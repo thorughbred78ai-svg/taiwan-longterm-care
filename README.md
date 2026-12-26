@@ -21,7 +21,9 @@
   社區照顧關懷據點
 - 缺口提示：日照／居家／床數每萬名長者單位數與全國中位數比較
   （**相對提示，非充足性或品質認定**）
-- GIS 點位圖與 GeoJSON 匯出；依縣市／服務類別／來源／關鍵字篩選
+- GIS 點位圖（Leaflet + MarkerCluster 聚合、OSM／NLSC 圖磚、可縮放平移、
+  點圓點看機構資訊）與 GeoJSON 匯出；關鍵字＋縣市＋區別快速搜尋
+  （即時過濾、清單分頁、點清單定位地圖）；座標經台灣範圍驗證，異常點不繪製
 - CSV 匯出（縣市彙總、機構清單）；1966 專線資訊
 
 ### 資料來源（2026-12-26 實測，免金鑰）
@@ -68,8 +70,10 @@ care, call the **1966 hotline** (Mon-Fri 08:30-12:00, 13:30-17:30, first
   occupancy, community care stations
 - Gap hints: day-care / home-care / beds per 10,000 elderly versus the
   national median (**relative hint only, not an adequacy or quality finding**)
-- GIS point map and GeoJSON export; filter by county / category / source /
-  keyword
+- GIS point map (Leaflet + MarkerCluster, OSM/NLSC tiles, zoom/pan,
+  click a dot for facility details) and GeoJSON export; quick search by
+  keyword + county + district (instant filtering, paginated list,
+  click a row to locate it); coordinates validated against the Taiwan box
 - CSV export (county summary, facility list); 1966 hotline information
 
 ### Data sources (verified 2026-12-26, keyless)

@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Taiwan Long-term Care Gap Map</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.Default.css">
 <style>
 :root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--muted:#5b6774;--line:#dde3ea;--accent:#0e7c66;--warn:#b45309;--bad:#b91c1c}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink)}
@@ -15,8 +18,10 @@ main{max-width:1180px;margin:0 auto;padding:16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
 .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 select,input,button{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff}
+#q{flex:1 1 220px;min-width:180px}
 button{background:var(--accent);color:#fff;border-color:var(--accent);cursor:pointer}
 button.ghost{background:#fff;color:var(--ink)}
+button:disabled{opacity:.45;cursor:default}
 .stats{display:flex;flex-wrap:wrap;gap:12px}
 .stat{flex:1 1 150px;background:#eef7f4;border-radius:10px;padding:12px}
 .stat .n{font-size:24px;font-weight:700}.stat .l{color:var(--muted);font-size:13px}
@@ -25,10 +30,21 @@ th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:right;white
 th:first-child,td:first-child{text-align:left}
 .wrap{overflow-x:auto}
 .hint{color:var(--warn);font-weight:600}.unknown{color:var(--muted)}
-canvas{width:100%;height:440px;background:#eaf2f8;border-radius:10px}
+/* Leaflet needs an explicit, non-zero container size or tiles/markers break. */
+#map{width:100%;height:560px;min-height:360px;background:#eaf2f8;border-radius:10px;z-index:0}
+@media(max-width:640px){#map{height:420px}}
+.leaflet-container{font:inherit}
+.legend{display:flex;flex-wrap:wrap;gap:14px;margin:8px 2px 0;font-size:13px;color:var(--muted)}
+.dot{display:inline-block;width:11px;height:11px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px #999;vertical-align:-1px;margin-right:5px}
+.facility-marker{background:transparent;border:none}
+.facility-marker span{display:block;width:14px;height:14px;border-radius:50%;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.45);cursor:pointer}
+.popup h3{margin:0 0 6px;font-size:15px;line-height:1.35}
+.popup p{margin:3px 0;font-size:13px}
 ul{list-style:none;margin:0;padding:0}li{padding:9px 4px;border-bottom:1px solid var(--line);font-size:14px}
+li.clickable{cursor:pointer}li.clickable:hover{background:#f0f7f4}
 .tag{display:inline-block;background:#e0f2ec;color:#065f46;border-radius:999px;padding:1px 8px;margin-right:4px;font-size:12px}
 small{color:var(--muted)}a{color:var(--accent)}
+.pager{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
 </style>
 </head>
 <body>
@@ -40,11 +56,13 @@ small{color:var(--muted)}a{color:var(--accent)}
 <main>
   <section class="card">
     <div class="controls">
-      <select id="county"></select>
-      <select id="category"></select>
-      <select id="source"></select>
+      <select id="county" aria-label="county"></select>
+      <select id="district" aria-label="district"></select>
+      <select id="category" aria-label="category"></select>
+      <select id="source" aria-label="source"></select>
       <input id="q" type="search">
       <button id="search"></button>
+      <button id="clear" class="ghost"></button>
       <button id="lang" class="ghost"></button>
       <a id="csv-summary" href="/api/summary.csv"></a>
       <a id="csv-facilities" href="/api/facilities.csv"></a>
@@ -55,7 +73,9 @@ small{color:var(--muted)}a{color:var(--accent)}
   </section>
   <section class="card">
     <h2 id="t-map-title"></h2>
-    <canvas id="map" width="1120" height="440"></canvas>
+    <div id="map" role="application" aria-label="GIS map"></div>
+    <div class="legend" id="legend"></div>
+    <p><small id="map-meta"></small></p>
     <p><small id="t-map-note"></small></p>
   </section>
   <section class="card">
@@ -66,52 +86,80 @@ small{color:var(--muted)}a{color:var(--accent)}
     <h2 id="t-list-title"></h2>
     <p><small id="list-meta"></small></p>
     <ul id="list"></ul>
+    <div class="pager">
+      <button id="prev" class="ghost"></button>
+      <span id="page-info"></span>
+      <button id="next" class="ghost"></button>
+    </div>
   </section>
   <footer><small id="t-footer"></small></footer>
 </main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.js"></script>
 <script>
 const I18N = {
 zh:{title:"台灣長照資源缺口地圖",subtitle:"ABC 據點／日間照顧／居家服務量能 vs 老年人口（免金鑰、本機執行）",
 hotline:'長照專線 <b>1966</b>：週一至週五 8:30-12:00、13:30-17:30，前 5 分鐘免費。申請長照評估與服務請撥 1966，正式資訊以 <a href="https://1966.gov.tw/" target="_blank" rel="noopener">1966.gov.tw</a> 為準。',
-note:"缺口提示：每萬名 65 歲以上長者的單位數低於全國中位數，僅為相對比較提示，不是充足性或品質認定。人口資料未就緒或缺漏時標示「無法判讀」，不代表安全或充足。電子郵件等個資欄位已丟棄。",
-allCounties:"全部縣市",allCategories:"全部服務類別",allSources:"全部來源",search:"查詢",langBtn:"English",
-qPh:"搜尋機構名稱／地址／代碼",csvSummary:"縣市彙總 CSV",csvFacilities:"機構清單 CSV",
-mapTitle:"GIS 點位圖",mapNote:"點位依經緯度繪製（篩選後最多 2,000 點）；無座標機構不顯示於圖上，但仍計入彙總。",
-tableTitle:"縣市彙總：量能 vs 老年人口",listTitle:"機構清單",
+note:"快速搜尋：輸入關鍵字（機構名稱／地址／代碼／電話／服務）或選縣市＋區別，下方地圖與清單即時更新。缺口提示：每萬名 65 歲以上長者的單位數低於全國中位數，僅為相對比較提示，不是充足性或品質認定。人口資料未就緒或缺漏時標示「無法判讀」，不代表安全或充足。電子郵件等個資欄位已丟棄。",
+allCounties:"全部縣市",allDistricts:"全部區別",allCategories:"全部服務類別",allSources:"全部來源",search:"查詢",clear:"清除",langBtn:"English",
+qPh:"關鍵字：機構名稱／地址／代碼／電話／服務",csvSummary:"縣市彙總 CSV",csvFacilities:"機構清單 CSV",
+mapTitle:"GIS 點位圖（可縮放、點選）",
+mapNote:"操作：滑鼠滾輪／雙擊／右上＋－縮放，拖曳平移；點聚合數字放大，點個別圓點看機構資訊；右上圖層可切換 OpenStreetMap／NLSC 國土測繪圖磚。座標經台灣範圍驗證（經度 118.0–122.1、緯度 21.8–26.4），異常或缺座標不繪製但仍計入清單與彙總。",
+tableTitle:"縣市彙總：量能 vs 老年人口",listTitle:"機構清單（點一筆可定位地圖）",
 loading:"載入中…",cannotJudge:"無法判讀",belowMedian:"低於中位數（相對缺口提示）",atAbove:"達中位數以上",
 popLoading:"老年人口資料背景抓取中（戶政司 ODRP014），就緒前缺口欄位為無法判讀。",
 stats:["ABC 特約單位","住宿式機構","社區照顧關懷據點","人口統計年月（民國）"],
 cols:["縣市","ABC單位","A","B","C","日照","居家","住宿床數","床位使用率%","關懷據點","65+人口","老年占比%","日照/萬長者","居家/萬長者","床數/萬長者","缺口提示（日照/居家/床）"],
 footer:"Creator: HHHuang．非官方工具．資料：衛福部長照服務資源地理地圖、內政部戶政司 ODRP014．本機 127.0.0.1 無登入，勿直接公開至網際網路。",
 shown:(a,b)=>`顯示 ${a} / 共 ${b} 筆`,noData:"查無符合機構（無法判讀不代表沒有服務，請撥 1966 或查官方地圖）。",
+mapMeta:(plotted,total,excluded)=>`地圖點位 ${plotted.toLocaleString()} / 篩選共 ${total.toLocaleString()} 筆；${excluded.toLocaleString()} 筆無有效台灣座標未繪製（仍在清單中）。`,
+mapUnavailable:"地圖函式庫載入失敗（需連線至 CDN 載入 Leaflet）；清單與彙總仍可使用，無法判讀地圖不代表沒有服務。",
+prev:"上一頁",next:"下一頁",page:(p,pages)=>`第 ${p} / ${pages} 頁`,beds:"開放床數",abcSite:"據點",code:"機構代碼",
 cats:{daycare:"日間照顧",home_care:"居家服務",small_multi:"小規模多機能",family_foster:"家庭托顧",group_home:"團體家屋",alley_station:"巷弄長照站",case_mgmt:"個案管理",transport:"交通接送",respite:"喘息服務",assistive:"輔具及居家無障礙",professional:"專業照護",meal:"營養餐飲",bath:"到宅沐浴車",home_doctor:"居家失能家庭醫師",residential:"住宿式機構",community_station:"社區照顧關懷據點"},
 sources:{abc:"ABC 特約單位",residential:"住宿式機構",ccare:"社區照顧關懷據點"}},
 en:{title:"Taiwan Long-term Care Gap Map",subtitle:"ABC sites / day care / home-care capacity vs elderly population (keyless, local-first)",
 hotline:'Long-term Care Hotline <b>1966</b>: Mon-Fri 08:30-12:00, 13:30-17:30, first 5 minutes free. Call 1966 to apply for assessment and services; see <a href="https://1966.gov.tw/" target="_blank" rel="noopener">1966.gov.tw</a> for official information.',
-note:"Gap hint: units per 10,000 residents aged 65+ below the national median is a relative comparison hint only, not an adequacy or quality finding. Missing population data is shown as cannot judge, never as safe or sufficient. E-mail and other personal-data fields are dropped.",
-allCounties:"All counties",allCategories:"All service categories",allSources:"All sources",search:"Search",langBtn:"ZH / Chinese",
-qPh:"Search by facility code",csvSummary:"County summary CSV",csvFacilities:"Facility list CSV",
-mapTitle:"GIS point map",mapNote:"Points plotted by longitude/latitude (up to 2,000 after filtering). Facilities without coordinates are omitted from the map but still counted in the summary.",
-tableTitle:"County summary: capacity vs elderly population",listTitle:"Facilities",
+note:"Quick search: type a keyword (facility code, phone, service, county) or pick a county and district; the map and list update instantly. Gap hint: units per 10,000 residents aged 65+ below the national median is a relative comparison hint only, not an adequacy or quality finding. Missing population data is shown as cannot judge, never as safe or sufficient. E-mail and other personal-data fields are dropped.",
+allCounties:"All counties",allDistricts:"All districts",allCategories:"All service categories",allSources:"All sources",search:"Search",clear:"Clear",langBtn:"ZH / Chinese",
+qPh:"Keyword: facility code / phone / service / county",csvSummary:"County summary CSV",csvFacilities:"Facility list CSV",
+mapTitle:"GIS point map (zoom and click)",
+mapNote:"How to use: mouse wheel, double-click, or the +/- buttons zoom; drag to pan. Click a cluster number to zoom in, click a dot for facility details. Switch OpenStreetMap / NLSC base tiles in the layer control. Coordinates are validated against the Taiwan box (lon 118.0-122.1, lat 21.8-26.4); invalid or missing coordinates are not plotted but remain in the list and summary.",
+tableTitle:"County summary: capacity vs elderly population",listTitle:"Facilities (click a row to locate it on the map)",
 loading:"Loading...",cannotJudge:"Cannot judge",belowMedian:"Below median (relative gap hint)",atAbove:"At or above median",
 popLoading:"Elderly population is loading in the background (Household Registration ODRP014); gap columns read cannot judge until ready.",
 stats:["ABC contracted units","Residential institutions","Community care stations","Population month (ROC)"],
 cols:["County","ABC units","A","B","C","Day care","Home care","Residential beds","Bed occupancy %","Community stations","Population 65+","Elderly share %","Day care /10k elderly","Home care /10k elderly","Beds /10k elderly","Gap hints (day/home/beds)"],
 footer:"Creator: HHHuang. Unofficial tool. Data: MOHW Long-term Care Resource GIS and Dept. of Household Registration ODRP014. Binds 127.0.0.1 with no login; do not expose directly to the internet.",
 shown:(a,b)=>`Showing ${a} of ${b}`,noData:"No matching facilities (cannot judge does not mean no service exists; call 1966 or check the official map).",
+mapMeta:(plotted,total,excluded)=>`Map points ${plotted.toLocaleString()} of ${total.toLocaleString()} filtered facilities; ${excluded.toLocaleString()} without valid Taiwan coordinates are not plotted (still in the list).`,
+mapUnavailable:"Map library failed to load (Leaflet CDN unreachable); the list and summary still work. An unavailable map does not mean no service exists.",
+prev:"Previous",next:"Next",page:(p,pages)=>`Page ${p} of ${pages}`,beds:"Open beds",abcSite:"site",code:"Facility code",
 cats:{daycare:"Day care",home_care:"Home care",small_multi:"Small-scale multi-function",family_foster:"Family foster care",group_home:"Group home",alley_station:"Alley long-term care station",case_mgmt:"Case management",transport:"Transport",respite:"Respite care",assistive:"Assistive devices / home accessibility",professional:"Professional care",meal:"Meal service",bath:"Mobile bath service",home_doctor:"Home doctor for disabled elderly",residential:"Residential institution",community_station:"Community care station"},
 sources:{abc:"ABC contracted units",residential:"Residential institutions",ccare:"Community care stations"}}
 };
+const PAGE_SIZE = 50;
+const SOURCE_COLORS = {abc:"#0e7c66",residential:"#7c3aed",ccare:"#d97706"};
 let lang = localStorage.getItem("tlc-lang") || "zh";
-let summary = null;
+let summary = null, districts = [], page = 0, listTotal = 0;
+let map = null, clusterGroup = null, markersByKey = new Map(), lastPoints = [];
 const $ = id => document.getElementById(id);
 const t = () => I18N[lang];
 const fmt = v => v === null || v === undefined ? "—" : Number(v).toLocaleString("en-US");
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const cleanPhone = s => String(s || "").replace(/[^0-9+()\-# ]/g, "");
+const keyOf = f => f.source + ":" + f.code;
 
 function hintText(h){
   if(h === "below_median_gap_hint") return `<span class="hint">${t().belowMedian}</span>`;
   if(h === "at_or_above_median") return t().atAbove;
   return `<span class="unknown">${t().cannotJudge}</span>`;
+}
+
+function districtLabel(d){
+  // English mode: county name + district code only, zero CJK.
+  return lang === "zh"
+    ? `${d.county_zh} ${d.district_zh} (${d.facilities})`
+    : `${d.county_en} - District ${d.district_code || "?"} (${d.facilities})`;
 }
 
 function applyStatic(){
@@ -122,6 +170,7 @@ function applyStatic(){
   $("t-hotline").innerHTML = t().hotline;
   $("t-note").textContent = t().note;
   $("search").textContent = t().search;
+  $("clear").textContent = t().clear;
   $("lang").textContent = t().langBtn;
   $("q").placeholder = t().qPh;
   $("csv-summary").textContent = t().csvSummary;
@@ -131,16 +180,26 @@ function applyStatic(){
   $("t-table-title").textContent = t().tableTitle;
   $("t-list-title").textContent = t().listTitle;
   $("t-footer").textContent = t().footer;
-  const countySel = $("county"), catSel = $("category"), srcSel = $("source");
-  const cv = countySel.value, kv = catSel.value, sv = srcSel.value;
+  $("prev").textContent = t().prev;
+  $("next").textContent = t().next;
+  $("legend").innerHTML = Object.entries(SOURCE_COLORS).map(([k,c]) =>
+    `<span><span class="dot" style="background:${c}"></span>${esc(t().sources[k])}</span>`).join("");
+  const countySel = $("county"), distSel = $("district"), catSel = $("category"), srcSel = $("source");
+  const cv = countySel.value, dv = distSel.value, kv = catSel.value, sv = srcSel.value;
   countySel.innerHTML = `<option value="">${t().allCounties}</option>` +
     (summary ? summary.counties.map(c =>
-      `<option value="${c.county_code}">${lang === "zh" ? c.county_zh : c.county_en}</option>`).join("") : "");
+      `<option value="${esc(c.county_code)}">${esc(lang === "zh" ? c.county_zh : c.county_en)}</option>`).join("") : "");
+  countySel.value = cv;
+  const visibleDistricts = districts.filter(d => !cv || d.county_code === cv);
+  distSel.innerHTML = `<option value="">${t().allDistricts}</option>` +
+    visibleDistricts.map(d =>
+      `<option value="${esc(d.district_code || d.district_zh)}" data-county="${esc(d.county_code)}">${esc(districtLabel(d))}</option>`).join("");
+  distSel.value = [...distSel.options].some(o => o.value === dv) ? dv : "";
   catSel.innerHTML = `<option value="">${t().allCategories}</option>` +
-    Object.entries(t().cats).map(([k,v]) => `<option value="${k}">${v}</option>`).join("");
+    Object.entries(t().cats).map(([k,v]) => `<option value="${k}">${esc(v)}</option>`).join("");
   srcSel.innerHTML = `<option value="">${t().allSources}</option>` +
-    Object.entries(t().sources).map(([k,v]) => `<option value="${k}">${v}</option>`).join("");
-  countySel.value = cv; catSel.value = kv; srcSel.value = sv;
+    Object.entries(t().sources).map(([k,v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+  catSel.value = kv; srcSel.value = sv;
 }
 
 function renderSummary(){
@@ -149,11 +208,11 @@ function renderSummary(){
   const vals = [summary.totals.abc_facilities, summary.totals.residential_institutions,
     summary.totals.community_stations, pop.ym_roc || t().cannotJudge];
   $("stats").innerHTML = vals.map((v,i) =>
-    `<div class="stat"><div class="n">${typeof v === "number" ? fmt(v) : v}</div><div class="l">${t().stats[i]}</div></div>`).join("") +
-    (pop.status !== "ready" ? `<p class="unknown">${t().popLoading}</p>` : "");
-  const head = "<tr>" + t().cols.map(c => `<th>${c}</th>`).join("") + "</tr>";
+    `<div class="stat"><div class="n">${typeof v === "number" ? fmt(v) : esc(v)}</div><div class="l">${esc(t().stats[i])}</div></div>`).join("") +
+    (pop.status !== "ready" ? `<p class="unknown">${esc(t().popLoading)}</p>` : "");
+  const head = "<tr>" + t().cols.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>";
   const rows = summary.counties.map(c => `<tr>
-    <td>${lang === "zh" ? c.county_zh : c.county_en}</td><td>${fmt(c.abc_total)}</td>
+    <td>${esc(lang === "zh" ? c.county_zh : c.county_en)}</td><td>${fmt(c.abc_total)}</td>
     <td>${fmt(c.a_sites)}</td><td>${fmt(c.b_sites)}</td><td>${fmt(c.c_sites)}</td>
     <td>${fmt(c.categories.daycare)}</td><td>${fmt(c.categories.home_care)}</td>
     <td>${fmt(c.beds)}</td><td>${fmt(c.occupancy_pct)}</td><td>${fmt(c.community_stations)}</td>
@@ -164,61 +223,210 @@ function renderSummary(){
   $("summary").innerHTML = head + rows;
 }
 
-function drawMap(facilities){
-  const cv = $("map"), ctx = cv.getContext("2d");
-  ctx.clearRect(0,0,cv.width,cv.height);
-  const pts = facilities.filter(f => f.lon && f.lat);
-  const colors = {abc:"#0e7c66",residential:"#7c3aed",ccare:"#d97706"};
-  for(const f of pts){
-    const x = (f.lon - 118.0) / (122.1 - 118.0) * cv.width;
-    const y = cv.height - (f.lat - 21.8) / (25.4 - 21.8) * cv.height;
-    ctx.fillStyle = colors[f.source] || "#333";
-    ctx.beginPath(); ctx.arc(x, y, 2.2, 0, Math.PI * 2); ctx.fill();
+/* ---------- Leaflet map ---------- */
+function initMap(){
+  if(map || typeof L === "undefined"){
+    if(typeof L === "undefined") $("map-meta").textContent = t().mapUnavailable;
+    return;
   }
+  map = L.map("map", {
+    center: [23.7, 121.0], zoom: 7, minZoom: 6, maxZoom: 18,
+    zoomControl: true, scrollWheelZoom: true, doubleClickZoom: true,
+    dragging: true, touchZoom: true, boxZoom: true, keyboard: true,
+    attributionControl: true
+  });
+  const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19, attribution: "&copy; OpenStreetMap contributors"
+  });
+  const nlsc = L.tileLayer("https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/{z}/{y}/{x}", {
+    maxZoom: 18, attribution: "NLSC"
+  });
+  osm.addTo(map);
+  L.control.layers({"OpenStreetMap": osm, "NLSC EMAP": nlsc}, null, {position: "topright"}).addTo(map);
+  L.control.scale({imperial: false}).addTo(map);
+  if(typeof L.markerClusterGroup === "function"){
+    clusterGroup = L.markerClusterGroup({
+      chunkedLoading: true, maxClusterRadius: 60, disableClusteringAtZoom: 16,
+      spiderfyOnMaxZoom: true, showCoverageOnHover: false, zoomToBoundsOnClick: true
+    });
+  } else {
+    clusterGroup = L.layerGroup(); // fallback; points capped in renderMap
+  }
+  map.addLayer(clusterGroup);
+  const fixSize = () => { if(map) map.invalidateSize(); };
+  requestAnimationFrame(fixSize);
+  setTimeout(fixSize, 150); setTimeout(fixSize, 600);
+  window.addEventListener("resize", fixSize);
+  if(window.ResizeObserver) new ResizeObserver(fixSize).observe($("map"));
+  window.__ltcMap = map; // for automated verification
 }
 
-async function loadFacilities(){
-  const p = new URLSearchParams({limit:"2000"});
+function popupHtml(f){
+  const tags = (f.categories || []).map(c => `<span class="tag">${esc(t().cats[c] || c)}</span>`).join("");
+  if(lang === "en"){
+    // English mode: code + translated fields only, no CJK names/addresses.
+    return `<div class="popup"><h3>${esc(f.code)}</h3>${tags}
+      <p>${esc(f.county_en)}${f.district_code ? " - District " + esc(f.district_code) : ""}</p>
+      <p>${esc(t().sources[f.source] || f.source)}${f.abc ? " - " + esc(f.abc) + " " + esc(t().abcSite) : ""}</p>
+      ${f.phone ? `<p>${esc(cleanPhone(f.phone))}</p>` : ""}
+      ${f.beds ? `<p>${esc(t().beds)}: ${fmt(f.beds)}</p>` : ""}
+      <p><small>${Number(f.lat).toFixed(5)}, ${Number(f.lon).toFixed(5)}</small></p></div>`;
+  }
+  return `<div class="popup"><h3>${esc(f.name)}</h3>${tags}
+    <p>${esc(f.county_zh)}${esc(f.district_zh || "")}${f.abc ? " - " + esc(f.abc) + esc(t().abcSite) : ""}</p>
+    ${f.address ? `<p>${esc(f.address)}</p>` : ""}
+    ${f.phone ? `<p>${esc(f.phone)}</p>` : ""}
+    ${f.beds ? `<p>${esc(t().beds)}: ${fmt(f.beds)}</p>` : ""}
+    <p><small>${esc(t().code)} ${esc(f.code)} - ${Number(f.lat).toFixed(5)}, ${Number(f.lon).toFixed(5)}</small></p></div>`;
+}
+
+function renderMap(points, total, excluded, fit){
+  lastPoints = points;
+  $("map-meta").textContent = t().mapMeta(points.length, total, excluded);
+  if(!map) return;
+  map.invalidateSize();
+  clusterGroup.clearLayers();
+  markersByKey = new Map();
+  const capped = (typeof L.markerClusterGroup !== "function") ? points.slice(0, 2000) : points;
+  const markers = capped.map(f => {
+    const icon = L.divIcon({
+      className: "facility-marker",
+      html: `<span style="background:${SOURCE_COLORS[f.source] || "#333"}"></span>`,
+      iconSize: [14, 14], iconAnchor: [7, 7]
+    });
+    const m = L.marker([f.lat, f.lon], {icon, title: lang === "zh" ? f.name : f.code});
+    m.bindPopup(popupHtml(f), {maxWidth: 320});
+    markersByKey.set(keyOf(f), m);
+    return m;
+  });
+  if(typeof clusterGroup.addLayers === "function") clusterGroup.addLayers(markers);
+  else markers.forEach(m => clusterGroup.addLayer(m));
+  if(fit === "taiwan"){
+    // Main island + Penghu first; Kinmen/Matsu clusters are a pan/zoom-out away.
+    map.fitBounds([[21.85, 119.3], [25.35, 122.05]]);
+  } else if(fit && markers.length){
+    const bounds = L.latLngBounds(points.map(f => [f.lat, f.lon]));
+    map.fitBounds(bounds.pad(0.05), {maxZoom: 14});
+  }
+  setTimeout(() => map && map.invalidateSize(), 100);
+}
+
+function focusFacility(f){
+  if(!map || !f.lat || !f.lon) return;
+  document.querySelector("#map").scrollIntoView({behavior: "smooth", block: "center"});
+  const m = markersByKey.get(keyOf(f));
+  // Zoom 16 disables clustering, so the individual marker becomes clickable.
+  map.flyTo([f.lat, f.lon], Math.max(map.getZoom(), 16), {duration: 0.6});
+  if(!m) return;
+  let attempts = 0;
+  const tryOpen = () => {
+    if(m.isPopupOpen()) return;
+    if(typeof clusterGroup.zoomToShowLayer === "function" && attempts === 0){
+      clusterGroup.zoomToShowLayer(m, () => m.openPopup());
+    } else {
+      m.openPopup();
+    }
+    if(++attempts < 6 && !m.isPopupOpen()) setTimeout(tryOpen, 600);
+  };
+  setTimeout(tryOpen, 800);
+}
+
+/* ---------- Search / list ---------- */
+function filterParams(){
+  const p = new URLSearchParams();
   if($("county").value) p.set("county", $("county").value);
+  if($("district").value) p.set("district", $("district").value);
   if($("category").value) p.set("category", $("category").value);
   if($("source").value) p.set("source", $("source").value);
   if($("q").value.trim()) p.set("q", $("q").value.trim());
+  return p;
+}
+
+async function loadFacilities(fitMap = "bounds"){
+  const p = filterParams();
   $("csv-facilities").href = "/api/facilities.csv?" + p.toString();
   $("geojson").href = "/api/geojson?" + p.toString();
-  const r = await fetch("/api/facilities?" + p.toString());
-  const j = await r.json();
+  const listParams = new URLSearchParams(p);
+  listParams.set("limit", String(PAGE_SIZE));
+  listParams.set("offset", String(page * PAGE_SIZE));
+  const [listRes, mapRes] = await Promise.all([
+    fetch("/api/facilities?" + listParams.toString()),
+    fetch("/api/map-points?" + p.toString())
+  ]);
+  const j = await listRes.json();
+  const mj = await mapRes.json();
   const facs = j.facilities || [];
-  drawMap(facs);
-  $("list-meta").textContent = t().shown(Math.min(facs.length, 100), j.total ?? 0);
-  $("list").innerHTML = facs.length ? facs.slice(0,100).map(f => {
-    const tags = f.categories.map(c => `<span class="tag">${t().cats[c] || c}</span>`).join("");
+  listTotal = j.total ?? 0;
+  const pages = Math.max(1, Math.ceil(listTotal / PAGE_SIZE));
+  if(page >= pages){ page = pages - 1; }
+  $("list-meta").textContent = t().shown(facs.length, listTotal);
+  $("page-info").textContent = t().page(page + 1, pages);
+  $("prev").disabled = page <= 0;
+  $("next").disabled = page >= pages - 1;
+  $("list").innerHTML = facs.length ? facs.map((f, i) => {
+    const tags = f.categories.map(c => `<span class="tag">${esc(t().cats[c] || c)}</span>`).join("");
+    const clickable = (f.lat && f.lon) ? ` class="clickable" data-idx="${i}"` : "";
     if(lang === "en"){
-      // English mode: code + translated fields only, no CJK facility names/addresses.
-      return `<li><b>${f.code}</b> ${tags}<br><small>${f.county_en}${f.abc ? " · " + f.abc : ""}${f.phone ? " · " + f.phone.replace(/[^0-9+()\-# ]/g,"") : ""}${f.beds ? " · beds " + f.beds : ""}</small></li>`;
+      return `<li${clickable}><b>${esc(f.code)}</b> ${tags}<br><small>${esc(f.county_en)}${f.district_code ? " - District " + esc(f.district_code) : ""}${f.abc ? " - " + esc(f.abc) : ""}${f.phone ? " - " + esc(cleanPhone(f.phone)) : ""}${f.beds ? " - " + esc(t().beds) + " " + fmt(f.beds) : ""}</small></li>`;
     }
-    return `<li><b>${f.name}</b> ${tags}<br><small>${f.county_zh}${f.abc ? " · " + f.abc + "據點" : ""} · ${f.address}${f.phone ? " · " + f.phone : ""}${f.beds ? " · 開放床數 " + f.beds : ""}</small></li>`;
-  }).join("") : `<li>${t().noData}</li>`;
+    return `<li${clickable}><b>${esc(f.name)}</b> ${tags}<br><small>${esc(f.county_zh)}${esc(f.district_zh || "")}${f.abc ? " - " + esc(f.abc) + esc(t().abcSite) : ""} - ${esc(f.address)}${f.phone ? " - " + esc(f.phone) : ""}${f.beds ? " - " + esc(t().beds) + " " + fmt(f.beds) : ""}</small></li>`;
+  }).join("") : `<li>${esc(t().noData)}</li>`;
+  document.querySelectorAll("#list li.clickable").forEach(li => {
+    li.addEventListener("click", () => focusFacility(facs[Number(li.dataset.idx)]));
+  });
+  renderMap(mj.points || [], mj.total ?? 0, mj.excluded_no_valid_taiwan_coords ?? 0, fitMap);
+}
+
+function refresh(resetPage = true){
+  if(resetPage) page = 0;
+  loadFacilities("bounds");
 }
 
 async function loadAll(){
-  applyStatic();
+  applyStatic(); initMap();
   $("list-meta").textContent = t().loading;
-  const r = await fetch("/api/summary");
-  summary = await r.json();
+  const [summaryRes, districtRes] = await Promise.all([
+    fetch("/api/summary"), fetch("/api/districts")
+  ]);
+  summary = await summaryRes.json();
+  districts = (await districtRes.json()).districts || [];
   applyStatic(); renderSummary();
-  await loadFacilities();
+  await loadFacilities("taiwan");
   if(summary.population && summary.population.status !== "ready"){
-    setTimeout(loadAll, 30000); // population background fetch; refresh once ready
+    setTimeout(loadAll, 30000);
   }
 }
-$("search").addEventListener("click", loadFacilities);
-$("county").addEventListener("change", loadFacilities);
-$("category").addEventListener("change", loadFacilities);
-$("source").addEventListener("change", loadFacilities);
+
+let debounce = null;
+$("q").addEventListener("input", () => {
+  clearTimeout(debounce);
+  debounce = setTimeout(() => refresh(true), 300);
+});
+$("q").addEventListener("keydown", e => { if(e.key === "Enter") refresh(true); });
+$("search").addEventListener("click", () => refresh(true));
+$("clear").addEventListener("click", () => {
+  $("county").value = ""; $("district").value = "";
+  $("category").value = ""; $("source").value = ""; $("q").value = "";
+  applyStatic(); $("district").value = ""; page = 0; loadFacilities("taiwan");
+});
+$("county").addEventListener("change", () => { applyStatic(); refresh(true); });
+$("district").addEventListener("change", () => {
+  const opt = $("district").selectedOptions[0];
+  if(opt && opt.dataset.county && !$("county").value){
+    $("county").value = opt.dataset.county;
+    const dv = $("district").value;
+    applyStatic(); $("district").value = dv;
+  }
+  refresh(true);
+});
+$("category").addEventListener("change", () => refresh(true));
+$("source").addEventListener("change", () => refresh(true));
+$("prev").addEventListener("click", () => { if(page > 0){ page--; loadFacilities(false); } });
+$("next").addEventListener("click", () => { page++; loadFacilities(false); });
 $("lang").addEventListener("click", () => {
   lang = lang === "zh" ? "en" : "zh";
   localStorage.setItem("tlc-lang", lang);
-  applyStatic(); renderSummary(); loadFacilities();
+  applyStatic(); renderSummary(); loadFacilities(false);
 });
 loadAll();
 </script>

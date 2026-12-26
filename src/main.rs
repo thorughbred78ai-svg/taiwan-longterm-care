@@ -45,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const INDEX: &str = include_str!("index.html");
 const GIS_BASE: &str = "https://ltcpgis.mohw.gov.tw/csv";
 const RIS_BASE: &str = "https://www.ris.gov.tw/rs-opendata/api/v1/datastore/ODRP014";
-const APP_UA: &str = "Mozilla/5.0 (compatible; taiwan-longterm-care/1.0; open source)";
+const APP_UA: &str = "Mozilla/5.0 (compatible; taiwan-longterm-care/1.0.1; open source)";
 const FACILITY_TTL_SECS: u64 = 6 * 3600;
 const POP_TTL_SECS: u64 = 24 * 3600;
 
@@ -141,6 +141,7 @@ struct Facility {
     county_zh: String,
     county_en: String,
     district_code: String,
+    district_zh: String,
     address: String,
     lon: Option<f64>,
     lat: Option<f64>,
@@ -242,8 +243,87 @@ fn col(header: &[String], name: &str) -> Option<usize> {
 fn cell(row: &[String], idx: Option<usize>) -> String {
     idx.and_then(|i| row.get(i)).map(|s| s.trim().to_string()).unwrap_or_default()
 }
-fn parse_coord(s: &str, lo: f64, hi: f64) -> Option<f64> {
-    s.parse::<f64>().ok().filter(|v| *v >= lo && *v <= hi)
+/// Taiwan-area coordinate check (incl. Kinmen/Matsu/Penghu). Upstream rows
+/// contain junk such as (1,1), (10010,10010050) and (165.5,27.9); anything
+/// outside this box is treated as missing, never plotted.
+fn valid_taiwan_coord(lon: f64, lat: f64) -> bool {
+    lon.is_finite() && lat.is_finite() && (118.0..=122.1).contains(&lon) && (21.8..=26.4).contains(&lat)
+}
+
+/// Parse a lon/lat pair; both must be present and inside Taiwan, else none.
+fn parse_coord_pair(lon_s: &str, lat_s: &str) -> (Option<f64>, Option<f64>) {
+    match (lon_s.parse::<f64>(), lat_s.parse::<f64>()) {
+        (Ok(lon), Ok(lat)) if valid_taiwan_coord(lon, lat) => (Some(lon), Some(lat)),
+        _ => (None, None),
+    }
+}
+
+/// District/township name from an address like "桃園市中壢區..." or
+/// "宜蘭縣礁溪鄉...". Returns "" when the address has no such prefix
+/// (common in res.csv); enrich_districts() then fills it from the code map.
+fn district_zh_from_address(county_zh_name: &str, address: &str) -> String {
+    let mut rest = address.trim();
+    // Strip the facility county, then any other county prefix (upstream has
+    // rows like "高雄市臺南市安平區..." for cross-county contracted units).
+    for _ in 0..2 {
+        let mut stripped = false;
+        for name in std::iter::once(county_zh_name).chain(COUNTIES.iter().map(|c| c.1)) {
+            for variant in [name.to_string(), name.replace('臺', "台")] {
+                if let Some(r) = rest.strip_prefix(&variant) {
+                    rest = r;
+                    stripped = true;
+                    break;
+                }
+            }
+            if stripped {
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let chars: Vec<char> = rest.chars().collect();
+    // Prefer 區/鄉 endings: district names such as 平鎮區/新市區/左鎮區
+    // contain 鎮/市 as their second character.
+    for suffixes in [['區', '鄉'], ['鎮', '市']] {
+        for i in 1..chars.len().min(5) {
+            if suffixes.contains(&chars[i]) {
+                return chars[..=i].iter().collect();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Fill district names/codes across sources: ABC rows carry both the MOI
+/// district code and a full address, so they define code<->name mapping;
+/// residential rows often lack the address prefix, ccare rows lack the code.
+fn enrich_districts(facilities: &mut [Facility]) {
+    let mut code_to_name: HashMap<String, String> = HashMap::new();
+    let mut county_name_to_code: HashMap<(String, String), String> = HashMap::new();
+    for f in facilities.iter() {
+        if !f.district_code.is_empty() && !f.district_zh.is_empty() {
+            code_to_name.entry(f.district_code.clone()).or_insert_with(|| f.district_zh.clone());
+            county_name_to_code
+                .entry((f.county_code.clone(), f.district_zh.clone()))
+                .or_insert_with(|| f.district_code.clone());
+        }
+    }
+    for f in facilities.iter_mut() {
+        if f.district_zh.is_empty() {
+            if let Some(name) = code_to_name.get(&f.district_code) {
+                f.district_zh = name.clone();
+            }
+        }
+        if f.district_code.is_empty() && !f.district_zh.is_empty() {
+            if let Some(code) =
+                county_name_to_code.get(&(f.county_code.clone(), f.district_zh.clone()))
+            {
+                f.district_code = code.clone();
+            }
+        }
+    }
 }
 
 /// Parse all.csv (ABC sites). E-mail / person fields are never read.
@@ -272,6 +352,8 @@ fn parse_abc(text: &str) -> (Vec<Facility>, usize, usize) {
         let svc = cell(row, c_svc);
         let entry = by_code.entry(code.clone()).or_insert_with(|| {
             order.push(code.clone());
+            let address = cell(row, c_addr);
+            let (lon, lat) = parse_coord_pair(&cell(row, c_lon), &cell(row, c_lat));
             Facility {
                 code: code.clone(),
                 name: cell(row, c_name),
@@ -280,9 +362,10 @@ fn parse_abc(text: &str) -> (Vec<Facility>, usize, usize) {
                 county_zh: county_zh(&county).to_string(),
                 county_en: county_en(&county).to_string(),
                 district_code: cell(row, c_dist),
-                address: cell(row, c_addr),
-                lon: parse_coord(&cell(row, c_lon), 118.0, 123.0),
-                lat: parse_coord(&cell(row, c_lat), 21.0, 26.5),
+                district_zh: district_zh_from_address(county_zh(&county), &address),
+                address,
+                lon,
+                lat,
                 abc: cell(row, c_abc),
                 phone: cell(row, c_tel),
                 source: "abc".to_string(),
@@ -298,8 +381,13 @@ fn parse_abc(text: &str) -> (Vec<Facility>, usize, usize) {
             }
         }
         if entry.lon.is_none() {
-            entry.lon = parse_coord(&cell(row, c_lon), 118.0, 123.0);
-            entry.lat = parse_coord(&cell(row, c_lat), 21.0, 26.5);
+            let (lon, lat) = parse_coord_pair(&cell(row, c_lon), &cell(row, c_lat));
+            entry.lon = lon;
+            entry.lat = lat;
+        }
+        if entry.district_zh.is_empty() {
+            entry.district_zh =
+                district_zh_from_address(&entry.county_zh.clone(), &cell(row, c_addr));
         }
     }
     let facilities = order.iter().filter_map(|c| by_code.remove(c)).collect();
@@ -326,6 +414,8 @@ fn parse_residential(text: &str) -> Vec<Facility> {
         if code.is_empty() || county_zh(&county).is_empty() || !seen.insert(code.clone()) {
             continue;
         }
+        let address = cell(row, c_addr);
+        let (lon, lat) = parse_coord_pair(&cell(row, c_lon), &cell(row, c_lat));
         out.push(Facility {
             code,
             name: cell(row, c_name),
@@ -334,9 +424,10 @@ fn parse_residential(text: &str) -> Vec<Facility> {
             county_zh: county_zh(&county).to_string(),
             county_en: county_en(&county).to_string(),
             district_code: cell(row, c_dist),
-            address: cell(row, c_addr),
-            lon: parse_coord(&cell(row, c_lon), 118.0, 123.0),
-            lat: parse_coord(&cell(row, c_lat), 21.0, 26.5),
+            district_zh: district_zh_from_address(county_zh(&county), &address),
+            address,
+            lon,
+            lat,
             phone: cell(row, c_tel),
             source: "residential".to_string(),
             categories: vec!["residential".to_string()],
@@ -365,15 +456,17 @@ fn parse_ccare(text: &str) -> Vec<Facility> {
         if county.is_empty() {
             continue;
         }
+        let (lon, lat) = parse_coord_pair(&cell(row, c_lon), &cell(row, c_lat));
         out.push(Facility {
             code: cell(row, c_code),
             name: cell(row, c_name),
             county_code: county.to_string(),
             county_zh: county_zh(county).to_string(),
             county_en: county_en(county).to_string(),
+            district_zh: cell(row, c_town),
             address: cell(row, c_addr),
-            lon: parse_coord(&cell(row, c_lon), 118.0, 123.0),
-            lat: parse_coord(&cell(row, c_lat), 21.0, 26.5),
+            lon,
+            lat,
             phone: cell(row, c_tel),
             source: "ccare".to_string(),
             categories: vec!["community_station".to_string()],
@@ -441,6 +534,7 @@ fn ensure_facilities(state: &Arc<AppState>) -> Result<(), String> {
     let (mut facilities, raw, skipped) = parse_abc(&texts["all"]);
     facilities.extend(parse_residential(&texts["res"]));
     facilities.extend(parse_ccare(&texts["ccare"]));
+    enrich_districts(&mut facilities);
     if facilities.is_empty() {
         return Err("no facilities parsed".to_string());
     }
@@ -761,19 +855,31 @@ fn summary_rows(data: &Data) -> Vec<Value> {
 #[derive(Deserialize, Default)]
 struct FacilityQuery {
     county: Option<String>,
+    district: Option<String>,
     category: Option<String>,
     abc: Option<String>,
     source: Option<String>,
     q: Option<String>,
     limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct DistrictQuery {
+    county: Option<String>,
 }
 
 fn filter_facilities<'a>(data: &'a Data, q: &FacilityQuery) -> Vec<&'a Facility> {
     let needle = q.q.clone().unwrap_or_default();
+    let needle_lc = needle.to_lowercase();
     data.facilities
         .iter()
         .filter(|f| {
             q.county.as_ref().map(|c| &f.county_code == c || &f.county_zh == c).unwrap_or(true)
+                && q.district
+                    .as_ref()
+                    .map(|d| &f.district_code == d || &f.district_zh == d)
+                    .unwrap_or(true)
                 && q.category
                     .as_ref()
                     .map(|c| f.categories.iter().any(|x| x == c))
@@ -781,9 +887,21 @@ fn filter_facilities<'a>(data: &'a Data, q: &FacilityQuery) -> Vec<&'a Facility>
                 && q.abc.as_ref().map(|a| &f.abc == a).unwrap_or(true)
                 && q.source.as_ref().map(|s| &f.source == s).unwrap_or(true)
                 && (needle.is_empty()
+                    // Common keyword aliases: 日照 = day care, etc.
+                    || (needle.contains("日照") && f.categories.iter().any(|c| c == "daycare"))
+                    || (needle.contains("關懷據點")
+                        && f.categories.iter().any(|c| c == "community_station"))
+                    || (needle.contains("住宿") && f.categories.iter().any(|c| c == "residential"))
+                    || (needle.contains("居家") && f.categories.iter().any(|c| c == "home_care"))
                     || f.name.contains(&needle)
                     || f.address.contains(&needle)
-                    || f.code.contains(&needle))
+                    || f.district_zh.contains(&needle)
+                    || f.county_zh.contains(&needle)
+                    || f.phone.contains(&needle)
+                    || f.services.iter().any(|s| s.contains(&needle))
+                    || f.code.to_lowercase().contains(&needle_lc)
+                    || f.county_en.to_lowercase().contains(&needle_lc)
+                    || f.categories.iter().any(|c| c.contains(&needle_lc)))
         })
         .collect()
 }
@@ -797,7 +915,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "service": "taiwan-longterm-care",
-        "version": "1.0.0",
+        "version": "1.0.1",
         "facilities_loaded": d.facilities.len(),
         "population_ym": d.population.as_ref().map(|p| p.ym.clone()),
         "population_fetching": d.pop_fetching,
@@ -819,6 +937,12 @@ async fn api_summary(State(state): State<Arc<AppState>>) -> Response {
         "community_stations": d.facilities.iter().filter(|f| f.source == "ccare").count(),
         "raw_abc_rows": d.raw_rows,
         "skipped_malformed_rows": d.skipped_rows,
+        "with_valid_taiwan_coords": d.facilities.iter()
+            .filter(|f| matches!((f.lon, f.lat), (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat)))
+            .count(),
+        "without_valid_taiwan_coords": d.facilities.iter()
+            .filter(|f| !matches!((f.lon, f.lat), (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat)))
+            .count(),
     });
     Json(json!({
         "fetched_at": d.fetched_at,
@@ -846,10 +970,99 @@ async fn api_facilities(
     let d = state.data.lock().unwrap();
     let all = filter_facilities(&d, &q);
     let limit = q.limit.unwrap_or(200).min(2000);
+    let offset = q.offset.unwrap_or(0).min(all.len());
+    let page: Vec<_> = all.iter().skip(offset).take(limit).collect();
     Json(json!({
         "total": all.len(),
-        "returned": all.len().min(limit),
-        "facilities": all.iter().take(limit).collect::<Vec<_>>(),
+        "returned": page.len(),
+        "offset": offset,
+        "limit": limit,
+        "facilities": page,
+    })).into_response()
+}
+
+/// District/township options for the county+district quick search.
+/// English labels are built client-side from county_en + district_code so
+/// English mode stays CJK-free; district_zh is for zh-TW mode / API users.
+async fn api_districts(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<DistrictQuery>,
+) -> Response {
+    if let Err(e) = ensure_facilities(&state) {
+        return (StatusCode::BAD_GATEWAY, Json(json!({
+            "error": "upstream_unavailable", "detail": e, "judgement": "cannot_judge"
+        }))).into_response();
+    }
+    let d = state.data.lock().unwrap();
+    let mut agg: BTreeMap<(String, String, String), Value> = BTreeMap::new();
+    for f in &d.facilities {
+        if f.district_zh.is_empty() && f.district_code.is_empty() {
+            continue;
+        }
+        if let Some(c) = &q.county {
+            if &f.county_code != c && &f.county_zh != c {
+                continue;
+            }
+        }
+        // Code-less rows key by name too, so distinct districts never collapse.
+        let key = (
+            f.county_code.clone(),
+            f.district_code.clone(),
+            if f.district_code.is_empty() { f.district_zh.clone() } else { String::new() },
+        );
+        let entry = agg.entry(key).or_insert_with(|| json!({
+            "county_code": f.county_code, "county_zh": f.county_zh,
+            "county_en": f.county_en, "district_code": f.district_code,
+            "district_zh": f.district_zh, "facilities": 0,
+        }));
+        entry["facilities"] = json!(entry["facilities"].as_i64().unwrap_or(0) + 1);
+        if entry["district_zh"].as_str().unwrap_or("").is_empty() && !f.district_zh.is_empty() {
+            entry["district_zh"] = json!(f.district_zh);
+        }
+    }
+    let districts: Vec<Value> = agg.into_values().collect();
+    Json(json!({"total": districts.len(), "districts": districts})).into_response()
+}
+
+/// Compact map points for Leaflet clustering. Only facilities whose
+/// coordinates pass the Taiwan check are returned; the count excluded is
+/// reported so the UI can say so instead of silently dropping them.
+async fn api_map_points(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FacilityQuery>,
+) -> Response {
+    if let Err(e) = ensure_facilities(&state) {
+        return (StatusCode::BAD_GATEWAY, Json(json!({
+            "error": "upstream_unavailable", "detail": e, "judgement": "cannot_judge"
+        }))).into_response();
+    }
+    let d = state.data.lock().unwrap();
+    let all = filter_facilities(&d, &q);
+    let limit = q.limit.unwrap_or(20_000).min(20_000);
+    let mut points = Vec::new();
+    let mut excluded = 0usize;
+    for f in &all {
+        match (f.lon, f.lat) {
+            (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat) => {
+                if points.len() < limit {
+                    points.push(json!({
+                        "code": f.code, "name": f.name,
+                        "county_code": f.county_code, "county_zh": f.county_zh,
+                        "county_en": f.county_en, "district_code": f.district_code,
+                        "district_zh": f.district_zh, "address": f.address,
+                        "phone": f.phone, "lon": lon, "lat": lat, "abc": f.abc,
+                        "source": f.source, "categories": f.categories, "beds": f.beds,
+                    }));
+                }
+            }
+            _ => excluded += 1,
+        }
+    }
+    Json(json!({
+        "total": all.len(),
+        "returned": points.len(),
+        "excluded_no_valid_taiwan_coords": excluded,
+        "points": points,
     })).into_response()
 }
 
@@ -866,12 +1079,16 @@ async fn api_geojson(
     let features: Vec<Value> = filter_facilities(&d, &q)
         .iter()
         .filter_map(|f| {
+            if !matches!((f.lon, f.lat), (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat)) {
+                return None;
+            }
             Some(json!({
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [f.lon?, f.lat?]},
                 "properties": {
                     "code": f.code, "name": f.name, "county_code": f.county_code,
                     "county_zh": f.county_zh, "county_en": f.county_en,
+                    "district_code": f.district_code, "district_zh": f.district_zh,
                     "abc": f.abc, "categories": f.categories, "source": f.source,
                     "address": f.address, "phone": f.phone,
                 }
@@ -890,13 +1107,14 @@ async fn api_facilities_csv(
     }
     let d = state.data.lock().unwrap();
     let mut out = String::from(
-        "code,name,county_code,county_zh,county_en,abc,source,categories,address,phone,lon,lat,beds,residents\n",
+        "code,name,county_code,county_zh,county_en,district_code,district_zh,abc,source,categories,address,phone,lon,lat,beds,residents\n",
     );
     for f in filter_facilities(&d, &q) {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape(&f.code), csv_escape(&f.name), f.county_code,
-            csv_escape(&f.county_zh), csv_escape(&f.county_en), f.abc, f.source,
+            csv_escape(&f.county_zh), csv_escape(&f.county_en),
+            f.district_code, csv_escape(&f.district_zh), f.abc, f.source,
             csv_escape(&f.categories.join(";")), csv_escape(&f.address),
             csv_escape(&f.phone),
             f.lon.map(|v| v.to_string()).unwrap_or_default(),
@@ -992,6 +1210,8 @@ async fn main() {
         .route("/api/health", get(health))
         .route("/api/summary", get(api_summary))
         .route("/api/facilities", get(api_facilities))
+        .route("/api/districts", get(api_districts))
+        .route("/api/map-points", get(api_map_points))
         .route("/api/geojson", get(api_geojson))
         .route("/api/facilities.csv", get(api_facilities_csv))
         .route("/api/summary.csv", get(api_summary_csv))
@@ -1124,6 +1344,78 @@ mod tests {
         assert_eq!(median(vec![1.0, 3.0]), Some(2.0));
         assert_eq!(per_10k(10, 0), None);
         assert_eq!(per_10k(10, 100_000), Some(1.0));
+    }
+
+    #[test]
+    fn taiwan_coord_validation_rejects_junk() {
+        assert!(valid_taiwan_coord(121.2, 24.9)); // Taoyuan
+        assert!(valid_taiwan_coord(118.3, 24.4)); // Kinmen
+        assert!(valid_taiwan_coord(119.9, 26.16)); // Matsu
+        assert!(!valid_taiwan_coord(1.0, 1.0));
+        assert!(!valid_taiwan_coord(165.537, 27.977));
+        assert!(!valid_taiwan_coord(10010.0, 10010050.0));
+        assert!(!valid_taiwan_coord(24.9, 121.2)); // swapped
+        assert_eq!(parse_coord_pair("121.2", "24.9"), (Some(121.2), Some(24.9)));
+        assert_eq!(parse_coord_pair("", "24.9"), (None, None));
+        assert_eq!(parse_coord_pair("999", "999"), (None, None));
+    }
+
+    #[test]
+    fn district_extraction_and_enrichment() {
+        assert_eq!(district_zh_from_address("桃園市", "桃園市中壢區某路1號"), "中壢區");
+        assert_eq!(district_zh_from_address("臺北市", "台北市大安區某路1號"), "大安區");
+        assert_eq!(district_zh_from_address("宜蘭縣", "宜蘭縣礁溪鄉某路1號"), "礁溪鄉");
+        assert_eq!(district_zh_from_address("嘉義縣", "嘉義縣阿里山鄉某路1號"), "阿里山鄉");
+        assert_eq!(district_zh_from_address("高雄市", "十全二路323號"), "");
+        assert_eq!(district_zh_from_address("桃園市", "桃園市平鎮區某路1號"), "平鎮區");
+        assert_eq!(district_zh_from_address("臺南市", "臺南市新市區某路1號"), "新市區");
+        assert_eq!(district_zh_from_address("臺南市", "臺南市左鎮區某路1號"), "左鎮區");
+        assert_eq!(district_zh_from_address("新竹縣", "新竹縣竹東鎮某路1號"), "竹東鎮");
+        assert_eq!(district_zh_from_address("雲林縣", "雲林縣斗六市某路1號"), "斗六市");
+        assert_eq!(district_zh_from_address("高雄市", "高雄市臺南市安平區某路1號"), "安平區");
+        let mut facs = vec![
+            Facility { code: "A1".into(), county_code: "68000".into(),
+                county_zh: "桃園市".into(), district_code: "68000010".into(),
+                district_zh: "中壢區".into(), source: "abc".into(), ..Default::default() },
+            Facility { code: "R1".into(), county_code: "68000".into(),
+                county_zh: "桃園市".into(), district_code: "68000010".into(),
+                source: "residential".into(), ..Default::default() },
+            Facility { code: "C1".into(), county_code: "68000".into(),
+                county_zh: "桃園市".into(), district_zh: "中壢區".into(),
+                source: "ccare".into(), ..Default::default() },
+        ];
+        enrich_districts(&mut facs);
+        assert_eq!(facs[1].district_zh, "中壢區");
+        assert_eq!(facs[2].district_code, "68000010");
+    }
+
+    #[test]
+    fn filter_by_district_and_keyword() {
+        let mut data = Data::default();
+        data.facilities = vec![
+            Facility { code: "X1".into(), name: "甲日照中心".into(),
+                county_code: "68000".into(), county_zh: "桃園市".into(),
+                county_en: "Taoyuan City".into(), district_code: "68000010".into(),
+                district_zh: "中壢區".into(), address: "桃園市中壢區某路1號".into(),
+                source: "abc".into(), categories: vec!["daycare".into()],
+                ..Default::default() },
+            Facility { code: "Y2".into(), name: "乙居家".into(),
+                county_code: "68000".into(), county_zh: "桃園市".into(),
+                county_en: "Taoyuan City".into(), district_code: "68000020".into(),
+                district_zh: "平鎮區".into(), source: "abc".into(),
+                categories: vec!["home_care".into()], ..Default::default() },
+        ];
+        let q = FacilityQuery { district: Some("68000010".into()), ..Default::default() };
+        assert_eq!(filter_facilities(&data, &q).len(), 1);
+        let q = FacilityQuery { district: Some("平鎮區".into()), ..Default::default() };
+        assert_eq!(filter_facilities(&data, &q)[0].code, "Y2");
+        let q = FacilityQuery { q: Some("日照".into()), ..Default::default() };
+        assert_eq!(filter_facilities(&data, &q).len(), 1);
+        let q = FacilityQuery { q: Some("taoyuan".into()), ..Default::default() };
+        assert_eq!(filter_facilities(&data, &q).len(), 2);
+        // 日照 is the everyday word for 日間照顧 (daycare).
+        let q = FacilityQuery { q: Some("日照".into()), ..Default::default() };
+        assert_eq!(filter_facilities(&data, &q)[0].code, "X1");
     }
 
     #[test]
