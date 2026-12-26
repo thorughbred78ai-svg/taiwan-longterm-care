@@ -13,8 +13,8 @@ Verify / 驗證方式:
 sha256sum -c SHA256SUMS
 cosign verify-blob \
   --key cosign.pub \
-  --bundle taiwan-longterm-care-v1.0.0-linux-x86_64.bundle \
-  taiwan-longterm-care-v1.0.0-linux-x86_64
+  --bundle taiwan-longterm-care-v1.0.1-linux-x86_64.bundle \
+  taiwan-longterm-care-v1.0.1-linux-x86_64
 ```
 
 A failed verification means: do not run the binary; re-download from the
