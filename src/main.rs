@@ -1,0 +1,1137 @@
+// 台灣長照資源缺口地圖 / Taiwan Long-term Care Gap Map
+// Creator: HHHuang. License: MIT.
+//
+// 功能：長照 ABC 據點／日間照顧／居家服務等特約單位量能，對照各縣市
+//       65 歲以上老年人口，呈現每萬名長者服務單位數的相對缺口提示、
+//       GIS 點位、縣市彙總、CSV／GeoJSON 匯出與 1966 長照專線資訊。
+//
+// 資料來源（2026-12-26 實測，免金鑰）：
+//   1. 衛生福利部長照服務資源地理地圖 https://ltcpgis.mohw.gov.tw/
+//      csv/all.csv（ABC 據點，實測 23,304 列／11,475 個機構代碼，含經緯度
+//      與特約服務項目）、csv/res.csv（住宿式機構開放床數／現有住民，
+//      實測 2,205 列）、csv/ccare.csv（社區照顧關懷據點，實測 3,967 列）。
+//      同一資料集亦上架 data.gov.tw 88270「長照ABC據點」；data.gov.tw
+//      網站/API 實測需 Authorization Key 或回 404，故直接抓衛福部地圖 CSV。
+//   2. 內政部戶政司開放資料 ODRP014「村里戶數、單一年齡人口」
+//      https://www.ris.gov.tw/rs-opendata/api/v1/datastore/ODRP014/{民國年月}
+//      免金鑰、分頁（實測 11511 共 7,781 村里、4 頁，單頁抓取約 40 秒以上，
+//      故背景抓取並快取於 data/population.json，未就緒時標示無法判讀）。
+//   3. 1966 長照專線 https://1966.gov.tw/（週一至週五 8:30-12:00、
+//      13:30-17:30，實測網站標示）。
+// 個資：電子郵件、負責人等欄位一律丟棄，不回傳、不儲存；僅保留機構
+//       公開服務電話（供民眾聯繫服務單位）。
+// 缺口：每萬名長者單位數低於全國中位數僅為「相對缺口提示」，不是服務
+//       品質或充足性認定；人口或量能資料缺漏一律「無法判讀」，不標安全。
+// 上游抓取以系統 curl 子程序進行（與同系列專案一致）。
+// 本機 127.0.0.1 無登入，勿直接公開至網際網路。
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use axum::{
+    extract::{Query, State},
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Json, Response},
+    routing::get,
+    Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const INDEX: &str = include_str!("index.html");
+const GIS_BASE: &str = "https://ltcpgis.mohw.gov.tw/csv";
+const RIS_BASE: &str = "https://www.ris.gov.tw/rs-opendata/api/v1/datastore/ODRP014";
+const APP_UA: &str = "Mozilla/5.0 (compatible; taiwan-longterm-care/1.0; open source)";
+const FACILITY_TTL_SECS: u64 = 6 * 3600;
+const POP_TTL_SECS: u64 = 24 * 3600;
+
+/// (code, zh, en) for the 22 counties/cities.
+const COUNTIES: &[(&str, &str, &str)] = &[
+    ("63000", "臺北市", "Taipei City"),
+    ("65000", "新北市", "New Taipei City"),
+    ("68000", "桃園市", "Taoyuan City"),
+    ("66000", "臺中市", "Taichung City"),
+    ("67000", "臺南市", "Tainan City"),
+    ("64000", "高雄市", "Kaohsiung City"),
+    ("10002", "宜蘭縣", "Yilan County"),
+    ("10004", "新竹縣", "Hsinchu County"),
+    ("10005", "苗栗縣", "Miaoli County"),
+    ("10007", "彰化縣", "Changhua County"),
+    ("10008", "南投縣", "Nantou County"),
+    ("10009", "雲林縣", "Yunlin County"),
+    ("10010", "嘉義縣", "Chiayi County"),
+    ("10013", "屏東縣", "Pingtung County"),
+    ("10014", "臺東縣", "Taitung County"),
+    ("10015", "花蓮縣", "Hualien County"),
+    ("10016", "澎湖縣", "Penghu County"),
+    ("10017", "基隆市", "Keelung City"),
+    ("10018", "新竹市", "Hsinchu City"),
+    ("10020", "嘉義市", "Chiayi City"),
+    ("09007", "連江縣", "Lienchiang County"),
+    ("09020", "金門縣", "Kinmen County"),
+];
+
+fn county_zh(code: &str) -> &'static str {
+    COUNTIES.iter().find(|c| c.0 == code).map(|c| c.1).unwrap_or("")
+}
+fn county_en(code: &str) -> &'static str {
+    COUNTIES.iter().find(|c| c.0 == code).map(|c| c.2).unwrap_or("")
+}
+fn county_code_of_name(name: &str) -> &'static str {
+    let norm = name.replace('台', "臺");
+    COUNTIES
+        .iter()
+        .find(|c| norm.starts_with(c.1))
+        .map(|c| c.0)
+        .unwrap_or("")
+}
+
+/// Service category key from a raw contracted-service label.
+fn category_of(service: &str) -> Option<&'static str> {
+    let s = service;
+    if s.contains("日間照顧") {
+        Some("daycare")
+    } else if s.contains("小規模多機能") {
+        Some("small_multi")
+    } else if s.contains("家庭托顧") {
+        Some("family_foster")
+    } else if s.contains("團體家屋") {
+        Some("group_home")
+    } else if s.contains("居家服務") {
+        Some("home_care")
+    } else if s.contains("巷弄長照站") {
+        Some("alley_station")
+    } else if s.contains("個案管理") {
+        Some("case_mgmt")
+    } else if s.contains("交通接送") {
+        Some("transport")
+    } else if s.contains("喘息") {
+        Some("respite")
+    } else if s.contains("輔具") {
+        Some("assistive")
+    } else if s.contains("專業照護") {
+        Some("professional")
+    } else if s.contains("營養餐飲") {
+        Some("meal")
+    } else if s.contains("沐浴車") {
+        Some("bath")
+    } else if s.contains("家庭醫師") {
+        Some("home_doctor")
+    } else {
+        None
+    }
+}
+
+const CATEGORIES: &[&str] = &[
+    "daycare", "home_care", "small_multi", "family_foster", "group_home",
+    "alley_station", "case_mgmt", "transport", "respite", "assistive",
+    "professional", "meal", "bath", "home_doctor",
+];
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Facility {
+    code: String,
+    name: String,
+    kind: String,
+    county_code: String,
+    county_zh: String,
+    county_en: String,
+    district_code: String,
+    address: String,
+    lon: Option<f64>,
+    lat: Option<f64>,
+    abc: String,
+    services: Vec<String>,
+    categories: Vec<String>,
+    phone: String,
+    source: String, // abc | residential | ccare
+    beds: Option<i64>,
+    residents: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct Population {
+    ym: String, // ROC yyyymm, e.g. 11511
+    fetched_at: i64,
+    // county_code -> (total, elderly65)
+    counties: BTreeMap<String, (i64, i64)>,
+}
+
+#[derive(Default)]
+struct Data {
+    facilities: Vec<Facility>,
+    fetched_at: i64,
+    raw_rows: usize,
+    skipped_rows: usize,
+    last_error: String,
+    population: Option<Population>,
+    pop_fetching: bool,
+    pop_error: String,
+}
+
+struct AppState {
+    data: Mutex<Data>,
+    last_activity: Mutex<Instant>,
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Minimal RFC4180 CSV parser (quoted fields, embedded commas/newlines).
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => row.push(std::mem::take(&mut field)),
+                '\r' => {}
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    if row.iter().any(|f| !f.trim().is_empty()) {
+                        rows.push(std::mem::take(&mut row));
+                    } else {
+                        row.clear();
+                    }
+                }
+                _ => field.push(c),
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        if row.iter().any(|f| !f.trim().is_empty()) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn col(header: &[String], name: &str) -> Option<usize> {
+    header.iter().position(|h| h.trim() == name)
+}
+fn cell(row: &[String], idx: Option<usize>) -> String {
+    idx.and_then(|i| row.get(i)).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+fn parse_coord(s: &str, lo: f64, hi: f64) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|v| *v >= lo && *v <= hi)
+}
+
+/// Parse all.csv (ABC sites). E-mail / person fields are never read.
+fn parse_abc(text: &str) -> (Vec<Facility>, usize, usize) {
+    let rows = parse_csv(text);
+    if rows.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+    let h = &rows[0];
+    let (c_name, c_code, c_kind, c_county, c_dist, c_addr, c_lon, c_lat, c_abc, c_svc, c_tel) = (
+        col(h, "機構名稱"), col(h, "機構代碼"), col(h, "機構種類"), col(h, "縣市"),
+        col(h, "區"), col(h, "地址全址"), col(h, "經度"), col(h, "緯度"),
+        col(h, "O_ABC"), col(h, "特約服務項目"), col(h, "機構電話"),
+    );
+    let raw = rows.len() - 1;
+    let mut skipped = 0usize;
+    let mut by_code: HashMap<String, Facility> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for row in &rows[1..] {
+        let code = cell(row, c_code);
+        let county = cell(row, c_county);
+        if code.is_empty() || county_zh(&county).is_empty() {
+            skipped += 1; // malformed upstream row: cannot judge, drop
+            continue;
+        }
+        let svc = cell(row, c_svc);
+        let entry = by_code.entry(code.clone()).or_insert_with(|| {
+            order.push(code.clone());
+            Facility {
+                code: code.clone(),
+                name: cell(row, c_name),
+                kind: cell(row, c_kind),
+                county_code: county.clone(),
+                county_zh: county_zh(&county).to_string(),
+                county_en: county_en(&county).to_string(),
+                district_code: cell(row, c_dist),
+                address: cell(row, c_addr),
+                lon: parse_coord(&cell(row, c_lon), 118.0, 123.0),
+                lat: parse_coord(&cell(row, c_lat), 21.0, 26.5),
+                abc: cell(row, c_abc),
+                phone: cell(row, c_tel),
+                source: "abc".to_string(),
+                ..Default::default()
+            }
+        });
+        if !svc.is_empty() && !entry.services.contains(&svc) {
+            entry.services.push(svc.clone());
+        }
+        if let Some(cat) = category_of(&svc) {
+            if !entry.categories.iter().any(|c| c == cat) {
+                entry.categories.push(cat.to_string());
+            }
+        }
+        if entry.lon.is_none() {
+            entry.lon = parse_coord(&cell(row, c_lon), 118.0, 123.0);
+            entry.lat = parse_coord(&cell(row, c_lat), 21.0, 26.5);
+        }
+    }
+    let facilities = order.iter().filter_map(|c| by_code.remove(c)).collect();
+    (facilities, raw, skipped)
+}
+
+/// Parse res.csv (residential institutions with beds/residents).
+fn parse_residential(text: &str) -> Vec<Facility> {
+    let rows = parse_csv(text);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let h = &rows[0];
+    let (c_name, c_code, c_kind, c_county, c_dist, c_addr, c_lon, c_lat, c_tel, c_beds, c_res) = (
+        col(h, "機構名稱"), col(h, "機構代碼"), col(h, "機構種類"), col(h, "縣市"),
+        col(h, "區"), col(h, "地址全址"), col(h, "經度"), col(h, "緯度"),
+        col(h, "機構電話"), col(h, "開放床數"), col(h, "現有住民"),
+    );
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for row in &rows[1..] {
+        let code = cell(row, c_code);
+        let county = cell(row, c_county);
+        if code.is_empty() || county_zh(&county).is_empty() || !seen.insert(code.clone()) {
+            continue;
+        }
+        out.push(Facility {
+            code,
+            name: cell(row, c_name),
+            kind: cell(row, c_kind),
+            county_code: county.clone(),
+            county_zh: county_zh(&county).to_string(),
+            county_en: county_en(&county).to_string(),
+            district_code: cell(row, c_dist),
+            address: cell(row, c_addr),
+            lon: parse_coord(&cell(row, c_lon), 118.0, 123.0),
+            lat: parse_coord(&cell(row, c_lat), 21.0, 26.5),
+            phone: cell(row, c_tel),
+            source: "residential".to_string(),
+            categories: vec!["residential".to_string()],
+            beds: cell(row, c_beds).parse().ok(),
+            residents: cell(row, c_res).parse().ok(),
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// Parse ccare.csv (community care stations; county given as name).
+fn parse_ccare(text: &str) -> Vec<Facility> {
+    let rows = parse_csv(text);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let h = &rows[0];
+    let (c_code, c_name, c_county, c_town, c_village, c_tel, c_addr, c_lon, c_lat) = (
+        col(h, "代碼"), col(h, "名稱"), col(h, "縣市"), col(h, "鄉鎮市區"),
+        col(h, "村里"), col(h, "電話"), col(h, "地址"), col(h, "經度"), col(h, "緯度"),
+    );
+    let mut out = Vec::new();
+    for row in &rows[1..] {
+        let county = county_code_of_name(&cell(row, c_county));
+        if county.is_empty() {
+            continue;
+        }
+        out.push(Facility {
+            code: cell(row, c_code),
+            name: cell(row, c_name),
+            county_code: county.to_string(),
+            county_zh: county_zh(county).to_string(),
+            county_en: county_en(county).to_string(),
+            address: cell(row, c_addr),
+            lon: parse_coord(&cell(row, c_lon), 118.0, 123.0),
+            lat: parse_coord(&cell(row, c_lat), 21.0, 26.5),
+            phone: cell(row, c_tel),
+            source: "ccare".to_string(),
+            categories: vec!["community_station".to_string()],
+            services: vec![format!("{} {}", cell(row, c_town), cell(row, c_village))],
+            ..Default::default()
+        });
+    }
+    out
+}
+
+fn curl_get(url: &str, max_secs: u64) -> Result<String, String> {
+    let out = std::process::Command::new("curl")
+        .args(["-s", "--compressed", "-A", APP_UA, "--max-time", &max_secs.to_string(), url])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("curl exit {:?}", out.status.code()));
+    }
+    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+}
+
+fn ensure_facilities(state: &Arc<AppState>) -> Result<(), String> {
+    {
+        let d = state.data.lock().unwrap();
+        if !d.facilities.is_empty() && now_epoch() - d.fetched_at < FACILITY_TTL_SECS as i64 {
+            return Ok(());
+        }
+    }
+    // Try on-disk cache first (data/*.csv, gitignored) if fresh enough.
+    let mut texts: HashMap<&str, String> = HashMap::new();
+    for name in ["all", "res", "ccare"] {
+        let path = format!("data/{name}.csv");
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(mtime) = meta.modified() {
+                if mtime.elapsed().map(|e| e.as_secs() < FACILITY_TTL_SECS).unwrap_or(false) {
+                    if let Ok(t) = std::fs::read_to_string(&path) {
+                        texts.insert(name, t);
+                    }
+                }
+            }
+        }
+    }
+    for name in ["all", "res", "ccare"] {
+        if !texts.contains_key(name) {
+            match curl_get(&format!("{GIS_BASE}/{name}.csv"), 60) {
+                Ok(t) if t.len() > 1000 => {
+                    let _ = std::fs::create_dir_all("data");
+                    let _ = std::fs::write(format!("data/{name}.csv"), &t);
+                    texts.insert(name, t);
+                }
+                Ok(_) => return Err(format!("upstream {name}.csv too small")),
+                Err(e) => {
+                    // Fall back to stale disk cache if present.
+                    if let Ok(t) = std::fs::read_to_string(format!("data/{name}.csv")) {
+                        texts.insert(name, t);
+                    } else {
+                        let mut d = state.data.lock().unwrap();
+                        d.last_error = e.clone();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    let (mut facilities, raw, skipped) = parse_abc(&texts["all"]);
+    facilities.extend(parse_residential(&texts["res"]));
+    facilities.extend(parse_ccare(&texts["ccare"]));
+    if facilities.is_empty() {
+        return Err("no facilities parsed".to_string());
+    }
+    let mut d = state.data.lock().unwrap();
+    d.facilities = facilities;
+    d.raw_rows = raw;
+    d.skipped_rows = skipped;
+    d.fetched_at = now_epoch();
+    d.last_error = String::new();
+    Ok(())
+}
+
+/// Civil date from epoch days (Howard Hinnant's algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Candidate ROC yyyymm values, newest first (population data lags ~1 month).
+fn candidate_yms() -> Vec<String> {
+    let days = now_epoch().div_euclid(86_400);
+    let (y, m, _) = civil_from_days(days);
+    let mut out = Vec::new();
+    let mut idx = y * 12 + (m as i64 - 1);
+    for _ in 0..4 {
+        let (yy, mm) = (idx.div_euclid(12), idx.rem_euclid(12) + 1);
+        out.push(format!("{}{:02}", yy - 1911, mm));
+        idx -= 1;
+    }
+    out
+}
+
+/// Sum one ODRP014 page into county totals. Returns total pages if valid.
+fn accumulate_population_page(
+    v: &Value,
+    counties: &mut BTreeMap<String, (i64, i64)>,
+) -> Option<usize> {
+    if v.get("responseCode")?.as_str()? != "OD-0101-S" {
+        return None;
+    }
+    let total_pages: usize = v.get("totalPage")?.as_str()?.parse().ok()?;
+    for rec in v.get("responseData")?.as_array()? {
+        let site = rec.get("site_id").and_then(|s| s.as_str()).unwrap_or("");
+        let code = county_code_of_name(site);
+        if code.is_empty() {
+            continue;
+        }
+        let total: i64 = rec
+            .get("people_total")
+            .and_then(|s| s.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut elderly: i64 = 0;
+        for age in 65..=99 {
+            for sex in ["m", "f"] {
+                let key = format!("people_age_{age:03}_{sex}");
+                elderly += rec
+                    .get(&key)
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+            }
+        }
+        for sex in ["m", "f"] {
+            let key = format!("people_age_100up_{sex}");
+            elderly += rec
+                .get(&key)
+                .and_then(|s| s.as_str())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+        }
+        let e = counties.entry(code.to_string()).or_insert((0, 0));
+        e.0 += total;
+        e.1 += elderly;
+    }
+    Some(total_pages)
+}
+
+fn fetch_population() -> Result<Population, String> {
+    let mut last_err = String::new();
+    for ym in candidate_yms() {
+        let first = match curl_get(&format!("{RIS_BASE}/{ym}"), 180) {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let v: Value = match serde_json::from_str(&first) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let mut counties = BTreeMap::new();
+        let pages = match accumulate_population_page(&v, &mut counties) {
+            Some(p) => p,
+            None => {
+                last_err = format!("no data for {ym}");
+                continue;
+            }
+        };
+        let mut ok = true;
+        for page in 2..=pages {
+            match curl_get(&format!("{RIS_BASE}/{ym}?page={page}"), 180)
+                .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+            {
+                Ok(v) => {
+                    if accumulate_population_page(&v, &mut counties).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = e;
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && counties.len() >= 20 {
+            return Ok(Population { ym, fetched_at: now_epoch(), counties });
+        }
+        last_err = format!("incomplete population for {ym}");
+    }
+    Err(last_err)
+}
+
+fn load_population_cache(state: &Arc<AppState>) {
+    if let Ok(t) = std::fs::read_to_string("data/population.json") {
+        if let Ok(p) = serde_json::from_str::<Population>(&t) {
+            state.data.lock().unwrap().population = Some(p);
+        }
+    }
+}
+
+/// Start background population refresh if stale/absent. Never blocks.
+fn maybe_refresh_population(state: &Arc<AppState>) {
+    let start = {
+        let mut d = state.data.lock().unwrap();
+        let fresh = d
+            .population
+            .as_ref()
+            .map(|p| now_epoch() - p.fetched_at < POP_TTL_SECS as i64)
+            .unwrap_or(false);
+        if fresh || d.pop_fetching {
+            false
+        } else {
+            d.pop_fetching = true;
+            true
+        }
+    };
+    if start {
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let result = fetch_population();
+            let mut d = st.data.lock().unwrap();
+            d.pop_fetching = false;
+            match result {
+                Ok(p) => {
+                    let _ = std::fs::create_dir_all("data");
+                    if let Ok(s) = serde_json::to_string(&p) {
+                        let _ = std::fs::write("data/population.json", s);
+                    }
+                    d.population = Some(p);
+                    d.pop_error = String::new();
+                }
+                Err(e) => d.pop_error = e,
+            }
+        });
+    }
+}
+
+fn median(mut vals: Vec<f64>) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = vals.len();
+    Some(if n % 2 == 1 { vals[n / 2] } else { (vals[n / 2 - 1] + vals[n / 2]) / 2.0 })
+}
+
+fn per_10k(count: i64, elderly: i64) -> Option<f64> {
+    if elderly <= 0 {
+        None
+    } else {
+        Some((count as f64 * 10_000.0 / elderly as f64 * 100.0).round() / 100.0)
+    }
+}
+
+/// County summary rows with gap hints. Missing population => cannot_judge.
+fn summary_rows(data: &Data) -> Vec<Value> {
+    #[derive(Default)]
+    struct Agg {
+        abc_total: i64,
+        a: i64,
+        b: i64,
+        c: i64,
+        cats: HashMap<String, i64>,
+        residential: i64,
+        beds: i64,
+        residents: i64,
+        ccare: i64,
+    }
+    let mut agg: HashMap<String, Agg> = HashMap::new();
+    for f in &data.facilities {
+        let e = agg.entry(f.county_code.clone()).or_default();
+        match f.source.as_str() {
+            "abc" => {
+                e.abc_total += 1;
+                match f.abc.as_str() {
+                    "A" => e.a += 1,
+                    "B" => e.b += 1,
+                    "C" => e.c += 1,
+                    _ => {}
+                }
+                for cat in &f.categories {
+                    *e.cats.entry(cat.clone()).or_insert(0) += 1;
+                }
+            }
+            "residential" => {
+                e.residential += 1;
+                e.beds += f.beds.unwrap_or(0);
+                e.residents += f.residents.unwrap_or(0);
+            }
+            "ccare" => e.ccare += 1,
+            _ => {}
+        }
+    }
+    let pop = data.population.as_ref();
+    // National medians of per-10k-elderly rates (only where population known).
+    let med = |pick: &dyn Fn(&Agg) -> i64| -> Option<f64> {
+        let vals: Vec<f64> = COUNTIES
+            .iter()
+            .filter_map(|(code, _, _)| {
+                let elderly = pop?.counties.get(*code)?.1;
+                per_10k(pick(agg.get(*code)?), elderly)
+            })
+            .collect();
+        median(vals)
+    };
+    let med_daycare = med(&|a: &Agg| *a.cats.get("daycare").unwrap_or(&0));
+    let med_home = med(&|a: &Agg| *a.cats.get("home_care").unwrap_or(&0));
+    let med_beds = med(&|a: &Agg| a.beds);
+
+    COUNTIES
+        .iter()
+        .map(|(code, zh, en)| {
+            let a = agg.get(*code);
+            let (total_pop, elderly) = pop
+                .and_then(|p| p.counties.get(*code))
+                .map(|(t, e)| (Some(*t), Some(*e)))
+                .unwrap_or((None, None));
+            let daycare = a.map(|x| *x.cats.get("daycare").unwrap_or(&0)).unwrap_or(0);
+            let home = a.map(|x| *x.cats.get("home_care").unwrap_or(&0)).unwrap_or(0);
+            let beds = a.map(|x| x.beds).unwrap_or(0);
+            let rate = |n: i64| elderly.and_then(|e| per_10k(n, e));
+            let hint = |r: Option<f64>, m: Option<f64>| -> &'static str {
+                match (r, m) {
+                    (Some(r), Some(m)) if r < m => "below_median_gap_hint",
+                    (Some(_), Some(_)) => "at_or_above_median",
+                    _ => "cannot_judge",
+                }
+            };
+            let mut cats = serde_json::Map::new();
+            for cat in CATEGORIES {
+                cats.insert(
+                    cat.to_string(),
+                    json!(a.map(|x| *x.cats.get(*cat).unwrap_or(&0)).unwrap_or(0)),
+                );
+            }
+            json!({
+                "county_code": code,
+                "county_zh": zh,
+                "county_en": en,
+                "abc_total": a.map(|x| x.abc_total).unwrap_or(0),
+                "a_sites": a.map(|x| x.a).unwrap_or(0),
+                "b_sites": a.map(|x| x.b).unwrap_or(0),
+                "c_sites": a.map(|x| x.c).unwrap_or(0),
+                "categories": cats,
+                "residential_institutions": a.map(|x| x.residential).unwrap_or(0),
+                "beds": beds,
+                "residents": a.map(|x| x.residents).unwrap_or(0),
+                "occupancy_pct": if beds > 0 {
+                    json!((a.map(|x| x.residents).unwrap_or(0) as f64 * 1000.0 / beds as f64).round() / 10.0)
+                } else { Value::Null },
+                "community_stations": a.map(|x| x.ccare).unwrap_or(0),
+                "population_total": total_pop,
+                "elderly_65plus": elderly,
+                "elderly_share_pct": match (total_pop, elderly) {
+                    (Some(t), Some(e)) if t > 0 =>
+                        json!((e as f64 * 1000.0 / t as f64).round() / 10.0),
+                    _ => Value::Null,
+                },
+                "daycare_per_10k_elderly": rate(daycare),
+                "home_care_per_10k_elderly": rate(home),
+                "beds_per_10k_elderly": rate(beds),
+                "gap_hints": {
+                    "daycare": hint(rate(daycare), med_daycare),
+                    "home_care": hint(rate(home), med_home),
+                    "beds": hint(rate(beds), med_beds),
+                },
+                "judgement": if elderly.is_some() { "relative_comparison_only" } else { "cannot_judge" },
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize, Default)]
+struct FacilityQuery {
+    county: Option<String>,
+    category: Option<String>,
+    abc: Option<String>,
+    source: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+fn filter_facilities<'a>(data: &'a Data, q: &FacilityQuery) -> Vec<&'a Facility> {
+    let needle = q.q.clone().unwrap_or_default();
+    data.facilities
+        .iter()
+        .filter(|f| {
+            q.county.as_ref().map(|c| &f.county_code == c || &f.county_zh == c).unwrap_or(true)
+                && q.category
+                    .as_ref()
+                    .map(|c| f.categories.iter().any(|x| x == c))
+                    .unwrap_or(true)
+                && q.abc.as_ref().map(|a| &f.abc == a).unwrap_or(true)
+                && q.source.as_ref().map(|s| &f.source == s).unwrap_or(true)
+                && (needle.is_empty()
+                    || f.name.contains(&needle)
+                    || f.address.contains(&needle)
+                    || f.code.contains(&needle))
+        })
+        .collect()
+}
+
+async fn index_page() -> Html<&'static str> {
+    Html(INDEX)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let d = state.data.lock().unwrap();
+    Json(json!({
+        "status": "ok",
+        "service": "taiwan-longterm-care",
+        "version": "1.0.0",
+        "facilities_loaded": d.facilities.len(),
+        "population_ym": d.population.as_ref().map(|p| p.ym.clone()),
+        "population_fetching": d.pop_fetching,
+    }))
+}
+
+async fn api_summary(State(state): State<Arc<AppState>>) -> Response {
+    if let Err(e) = ensure_facilities(&state) {
+        return (StatusCode::BAD_GATEWAY, Json(json!({
+            "error": "upstream_unavailable", "detail": e, "judgement": "cannot_judge"
+        }))).into_response();
+    }
+    maybe_refresh_population(&state);
+    let d = state.data.lock().unwrap();
+    let rows = summary_rows(&d);
+    let totals = json!({
+        "abc_facilities": d.facilities.iter().filter(|f| f.source == "abc").count(),
+        "residential_institutions": d.facilities.iter().filter(|f| f.source == "residential").count(),
+        "community_stations": d.facilities.iter().filter(|f| f.source == "ccare").count(),
+        "raw_abc_rows": d.raw_rows,
+        "skipped_malformed_rows": d.skipped_rows,
+    });
+    Json(json!({
+        "fetched_at": d.fetched_at,
+        "population": {
+            "ym_roc": d.population.as_ref().map(|p| p.ym.clone()),
+            "fetching": d.pop_fetching,
+            "error": d.pop_error,
+            "status": if d.population.is_some() { "ready" } else { "cannot_judge" },
+        },
+        "totals": totals,
+        "counties": rows,
+        "note": "Below-median rates are relative gap hints only, not adequacy or quality findings. Missing data means cannot judge, never safe.",
+    })).into_response()
+}
+
+async fn api_facilities(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FacilityQuery>,
+) -> Response {
+    if let Err(e) = ensure_facilities(&state) {
+        return (StatusCode::BAD_GATEWAY, Json(json!({
+            "error": "upstream_unavailable", "detail": e, "judgement": "cannot_judge"
+        }))).into_response();
+    }
+    let d = state.data.lock().unwrap();
+    let all = filter_facilities(&d, &q);
+    let limit = q.limit.unwrap_or(200).min(2000);
+    Json(json!({
+        "total": all.len(),
+        "returned": all.len().min(limit),
+        "facilities": all.iter().take(limit).collect::<Vec<_>>(),
+    })).into_response()
+}
+
+async fn api_geojson(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FacilityQuery>,
+) -> Response {
+    if let Err(e) = ensure_facilities(&state) {
+        return (StatusCode::BAD_GATEWAY, Json(json!({
+            "error": "upstream_unavailable", "detail": e, "judgement": "cannot_judge"
+        }))).into_response();
+    }
+    let d = state.data.lock().unwrap();
+    let features: Vec<Value> = filter_facilities(&d, &q)
+        .iter()
+        .filter_map(|f| {
+            Some(json!({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [f.lon?, f.lat?]},
+                "properties": {
+                    "code": f.code, "name": f.name, "county_code": f.county_code,
+                    "county_zh": f.county_zh, "county_en": f.county_en,
+                    "abc": f.abc, "categories": f.categories, "source": f.source,
+                    "address": f.address, "phone": f.phone,
+                }
+            }))
+        })
+        .collect();
+    Json(json!({"type": "FeatureCollection", "features": features})).into_response()
+}
+
+async fn api_facilities_csv(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FacilityQuery>,
+) -> Response {
+    if let Err(e) = ensure_facilities(&state) {
+        return (StatusCode::BAD_GATEWAY, format!("cannot_judge: {e}")).into_response();
+    }
+    let d = state.data.lock().unwrap();
+    let mut out = String::from(
+        "code,name,county_code,county_zh,county_en,abc,source,categories,address,phone,lon,lat,beds,residents\n",
+    );
+    for f in filter_facilities(&d, &q) {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            csv_escape(&f.code), csv_escape(&f.name), f.county_code,
+            csv_escape(&f.county_zh), csv_escape(&f.county_en), f.abc, f.source,
+            csv_escape(&f.categories.join(";")), csv_escape(&f.address),
+            csv_escape(&f.phone),
+            f.lon.map(|v| v.to_string()).unwrap_or_default(),
+            f.lat.map(|v| v.to_string()).unwrap_or_default(),
+            f.beds.map(|v| v.to_string()).unwrap_or_default(),
+            f.residents.map(|v| v.to_string()).unwrap_or_default(),
+        ));
+    }
+    (
+        [(header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+         (header::CONTENT_DISPOSITION, "attachment; filename=\"longterm-care-facilities.csv\"")],
+        out,
+    ).into_response()
+}
+
+async fn api_summary_csv(State(state): State<Arc<AppState>>) -> Response {
+    if let Err(e) = ensure_facilities(&state) {
+        return (StatusCode::BAD_GATEWAY, format!("cannot_judge: {e}")).into_response();
+    }
+    maybe_refresh_population(&state);
+    let d = state.data.lock().unwrap();
+    let mut out = String::from(
+        "county_code,county_zh,county_en,abc_total,a_sites,b_sites,c_sites,daycare,home_care,residential_institutions,beds,residents,community_stations,population_total,elderly_65plus,elderly_share_pct,daycare_per_10k_elderly,home_care_per_10k_elderly,beds_per_10k_elderly,judgement\n",
+    );
+    for r in summary_rows(&d) {
+        let s = |k: &str| match &r[k] {
+            Value::Null => String::new(),
+            Value::String(v) => csv_escape(v),
+            v => v.to_string(),
+        };
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            s("county_code"), s("county_zh"), s("county_en"), s("abc_total"),
+            s("a_sites"), s("b_sites"), s("c_sites"),
+            r["categories"]["daycare"], r["categories"]["home_care"],
+            s("residential_institutions"), s("beds"), s("residents"),
+            s("community_stations"), s("population_total"), s("elderly_65plus"),
+            s("elderly_share_pct"), s("daycare_per_10k_elderly"),
+            s("home_care_per_10k_elderly"), s("beds_per_10k_elderly"), s("judgement"),
+        ));
+    }
+    (
+        [(header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+         (header::CONTENT_DISPOSITION, "attachment; filename=\"longterm-care-summary.csv\"")],
+        out,
+    ).into_response()
+}
+
+async fn api_hotline() -> Json<Value> {
+    Json(json!({
+        "hotline": "1966",
+        "name_zh": "長照專線",
+        "name_en": "Long-term Care Hotline",
+        "hours_zh": "週一至週五 8:30-12:00、13:30-17:30",
+        "hours_en": "Mon-Fri 08:30-12:00, 13:30-17:30",
+        "first_5_minutes_free": true,
+        "official_site": "https://1966.gov.tw/",
+        "note": "Call 1966 to apply for long-term care assessment and services. Verify current hours on the official site.",
+    }))
+}
+
+async fn api_sources(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let d = state.data.lock().unwrap();
+    Json(json!({
+        "sources": [
+            {"name": "MOHW Long-term Care Resource GIS (ABC sites / residential / community stations)",
+             "url": "https://ltcpgis.mohw.gov.tw/", "key_required": false,
+             "files": ["csv/all.csv", "csv/res.csv", "csv/ccare.csv"],
+             "also_on": "data.gov.tw dataset 88270 (API required a key when tested 2026-12-26)"},
+            {"name": "Dept. of Household Registration ODRP014 (population by single year of age)",
+             "url": RIS_BASE, "key_required": false,
+             "population_ym_roc": d.population.as_ref().map(|p| p.ym.clone())},
+            {"name": "1966 Long-term Care Hotline", "url": "https://1966.gov.tw/",
+             "key_required": false},
+        ],
+        "facilities_fetched_at": d.fetched_at,
+        "last_error": d.last_error,
+        "population_error": d.pop_error,
+    }))
+}
+
+#[tokio::main]
+async fn main() {
+    let state = Arc::new(AppState {
+        data: Mutex::new(Data::default()),
+        last_activity: Mutex::new(Instant::now()),
+    });
+    load_population_cache(&state);
+    maybe_refresh_population(&state);
+    let activity_state = state.clone();
+    let app = Router::new()
+        .route("/", get(index_page))
+        .route("/api/health", get(health))
+        .route("/api/summary", get(api_summary))
+        .route("/api/facilities", get(api_facilities))
+        .route("/api/geojson", get(api_geojson))
+        .route("/api/facilities.csv", get(api_facilities_csv))
+        .route("/api/summary.csv", get(api_summary_csv))
+        .route("/api/hotline", get(api_hotline))
+        .route("/api/sources", get(api_sources))
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let st = activity_state.clone();
+                async move {
+                    *st.last_activity.lock().unwrap() = Instant::now();
+                    next.run(req).await
+                }
+            },
+        ))
+        .with_state(state.clone());
+
+    // systemd socket activation (fd 3) or direct bind 127.0.0.1:8933
+    let listener = if std::env::var("LISTEN_FDS").map(|v| v != "0").unwrap_or(false) {
+        use std::os::unix::io::FromRawFd;
+        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(3) };
+        std_listener.set_nonblocking(true).expect("nonblocking");
+        tokio::net::TcpListener::from_std(std_listener).expect("socket activation listener")
+    } else {
+        let port: u16 =
+            std::env::var("PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8933);
+        tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("bind 127.0.0.1")
+    };
+    eprintln!("taiwan-longterm-care listening on {:?}", listener.local_addr());
+
+    let idle_secs: u64 =
+        std::env::var("IDLE_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
+    if idle_secs > 0 {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if st.last_activity.lock().unwrap().elapsed() > Duration::from_secs(idle_secs) {
+                    eprintln!("idle {idle_secs}s, exiting for socket activation");
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+    axum::serve(listener, app).await.expect("serve");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_quoted_fields() {
+        let rows = parse_csv("a,b\n\"x,y\",\"q\"\"z\"\n");
+        assert_eq!(rows[1], vec!["x,y".to_string(), "q\"z".to_string()]);
+    }
+
+    #[test]
+    fn county_maps() {
+        assert_eq!(county_zh("68000"), "桃園市");
+        assert_eq!(county_en("68000"), "Taoyuan City");
+        assert_eq!(county_code_of_name("桃園市中壢區"), "68000");
+        assert_eq!(county_code_of_name("台北市大安區"), "63000");
+        assert_eq!(county_code_of_name("未知"), "");
+    }
+
+    #[test]
+    fn categories_classified() {
+        assert_eq!(category_of("日間照顧服務(BB)"), Some("daycare"));
+        assert_eq!(category_of("居家服務"), Some("home_care"));
+        assert_eq!(category_of("小規模多機能服務"), Some("small_multi"));
+        assert_eq!(category_of("巷弄長照站"), Some("alley_station"));
+        assert_eq!(category_of("其他"), None);
+    }
+
+    #[test]
+    fn abc_parse_merges_and_drops_email() {
+        let text = "\u{feff}機構名稱,機構代碼,機構種類,縣市,區,地址全址,經度,緯度,O_ABC,特約服務項目,特約縣市,機構電話,電子郵件\n\
+            甲日照,CODE1,2,68000,68000010,桃園市中壢區某路1號,121.2,24.9,B,日間照顧服務(BB),68000,03-123,secret@example.com\n\
+            甲日照,CODE1,2,68000,68000010,桃園市中壢區某路1號,121.2,24.9,B,喘息服務,68000,03-123,secret@example.com\n\
+            壞列,BAD,2,XXXXX,,地址,999,999,B,居家服務,,,\n";
+        let (facs, raw, skipped) = parse_abc(text);
+        assert_eq!(raw, 3);
+        assert_eq!(skipped, 1);
+        assert_eq!(facs.len(), 1);
+        assert_eq!(facs[0].categories, vec!["daycare".to_string(), "respite".to_string()]);
+        let s = serde_json::to_string(&facs[0]).unwrap();
+        assert!(!s.contains("secret@example.com"));
+    }
+
+    #[test]
+    fn elderly_sum_from_odrp_page() {
+        let mut rec = serde_json::Map::new();
+        rec.insert("site_id".into(), json!("桃園市中壢區"));
+        rec.insert("people_total".into(), json!("1000"));
+        for age in 65..=99 {
+            rec.insert(format!("people_age_{age:03}_m"), json!("1"));
+            rec.insert(format!("people_age_{age:03}_f"), json!("2"));
+        }
+        rec.insert("people_age_100up_m".into(), json!("3"));
+        rec.insert("people_age_100up_f".into(), json!("4"));
+        rec.insert("people_age_064_m".into(), json!("99")); // must not count
+        let v = json!({"responseCode": "OD-0101-S", "totalPage": "4",
+                       "responseData": [Value::Object(rec)]});
+        let mut counties = BTreeMap::new();
+        assert_eq!(accumulate_population_page(&v, &mut counties), Some(4));
+        assert_eq!(counties["68000"], (1000, 35 * 3 + 7));
+    }
+
+    #[test]
+    fn gap_cannot_judge_without_population() {
+        let mut data = Data::default();
+        data.facilities.push(Facility {
+            code: "X1".into(),
+            county_code: "68000".into(),
+            source: "abc".into(),
+            abc: "B".into(),
+            categories: vec!["daycare".into()],
+            ..Default::default()
+        });
+        let rows = summary_rows(&data);
+        let taoyuan = rows.iter().find(|r| r["county_code"] == "68000").unwrap();
+        assert_eq!(taoyuan["judgement"], "cannot_judge");
+        assert_eq!(taoyuan["gap_hints"]["daycare"], "cannot_judge");
+        assert!(taoyuan["daycare_per_10k_elderly"].is_null());
+    }
+
+    #[test]
+    fn median_and_per10k() {
+        assert_eq!(median(vec![1.0, 3.0, 2.0]), Some(2.0));
+        assert_eq!(median(vec![1.0, 3.0]), Some(2.0));
+        assert_eq!(per_10k(10, 0), None);
+        assert_eq!(per_10k(10, 100_000), Some(1.0));
+    }
+
+    #[test]
+    fn roc_ym_candidates_shape() {
+        for ym in candidate_yms() {
+            assert_eq!(ym.len(), 5);
+            assert!(ym.chars().all(|c| c.is_ascii_digit()));
+        }
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+}

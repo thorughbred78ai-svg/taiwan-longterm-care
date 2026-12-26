@@ -1,0 +1,8 @@
+[Unit]
+Description=Taiwan Long-term Care Gap Map socket
+
+[Socket]
+ListenStream=127.0.0.1:8933
+
+[Install]
+WantedBy=sockets.target

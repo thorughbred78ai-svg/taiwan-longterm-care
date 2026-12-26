@@ -1,0 +1,108 @@
+# 台灣長照資源缺口地圖 / Taiwan Long-term Care Gap Map
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-axum-orange.svg)](https://www.rust-lang.org/)
+[![Creator](https://img.shields.io/badge/Creator-HHHuang-blue.svg)](https://github.com/thorughbred78ai-svg)
+
+[繁體中文](#繁體中文) | [English](#english)
+
+![screenshot](docs/screenshot.png)
+
+## 繁體中文
+
+長照 ABC 據點、日間照顧與居家服務等特約單位量能，對照各縣市 65 歲以上
+老年人口，呈現每萬名長者服務單位數的相對缺口提示與 GIS 點位，免金鑰、
+本機執行。申請長照請撥 **1966 長照專線**（週一至週五 8:30-12:00、
+13:30-17:30，前 5 分鐘免費）。
+
+### 功能
+- 縣市彙總：ABC 據點（A 社區整合型／B 複合型／C 巷弄長照站）、日照、
+  居家、小規模多機能等 14 類特約服務、住宿式機構床數與使用率、
+  社區照顧關懷據點
+- 缺口提示：日照／居家／床數每萬名長者單位數與全國中位數比較
+  （**相對提示，非充足性或品質認定**）
+- GIS 點位圖與 GeoJSON 匯出；依縣市／服務類別／來源／關鍵字篩選
+- CSV 匯出（縣市彙總、機構清單）；1966 專線資訊
+
+### 資料來源（2026-12-26 實測，免金鑰）
+- 衛生福利部長照服務資源地理地圖 <https://ltcpgis.mohw.gov.tw/>：
+  `csv/all.csv`（ABC 據點，實測 23,304 列／11,475 個機構代碼，含經緯度）、
+  `csv/res.csv`（住宿式機構，2,205 列，含開放床數／現有住民）、
+  `csv/ccare.csv`（社區照顧關懷據點，3,967 列）。同一 ABC 資料集亦上架
+  data.gov.tw 88270；data.gov.tw API 實測需 Authorization Key，故直接抓
+  衛福部地圖 CSV。
+- 內政部戶政司 ODRP014「村里戶數、單一年齡人口」免金鑰 API，彙總各縣市
+  65 歲以上人口；單頁抓取約 40 秒以上，故背景抓取並快取於
+  `data/population.json`，未就緒前缺口欄位標示「無法判讀」。
+- 1966 長照專線 <https://1966.gov.tw/>（服務時間實測網站標示）。
+
+### 快速開始
+```bash
+cargo run --release        # http://127.0.0.1:8933（免金鑰）
+```
+或下載 Release binary 執行。systemd socket activation 範例見 `systemd/`
+（idle 600 秒自動退出）。`IDLE_TIMEOUT_SECS=0` 可停用 idle 退出。
+
+### 誠實邊界
+- 非官方工具；缺口僅為相對中位數提示，不代表服務充足與否或品質
+- 上游無法連線、人口未就緒或欄位缺漏一律「無法判讀」，不標示安全
+- 特約單位數不等於實際服務量能（人力、收案、等候名單未含）；床位使用率
+  為開放床數與現有住民之比，住民數可能落後
+- 電子郵件、負責人等個資欄位丟棄不回傳、不儲存；僅保留機構公開服務電話
+- 本機 127.0.0.1 無登入，勿直接公開至網際網路
+
+Creator: HHHuang。相關專案見 [台灣水資源開放系列](https://github.com/thorughbred78ai-svg/taiwan-water-open-series)。
+
+## English
+
+Long-term care ABC sites, day-care and home-care contracted capacity versus
+the population aged 65+ in each county, with per-10,000-elderly relative gap
+hints and a GIS point map. Keyless and local-first. To apply for long-term
+care, call the **1966 hotline** (Mon-Fri 08:30-12:00, 13:30-17:30, first
+5 minutes free).
+
+### Features
+- County summary: ABC sites (A community-integrated / B composite /
+  C alley stations), 14 contracted service categories including day care,
+  home care and small-scale multi-function care, residential beds and
+  occupancy, community care stations
+- Gap hints: day-care / home-care / beds per 10,000 elderly versus the
+  national median (**relative hint only, not an adequacy or quality finding**)
+- GIS point map and GeoJSON export; filter by county / category / source /
+  keyword
+- CSV export (county summary, facility list); 1966 hotline information
+
+### Data sources (verified 2026-12-26, keyless)
+- MOHW Long-term Care Resource GIS <https://ltcpgis.mohw.gov.tw/>:
+  `csv/all.csv` (ABC sites; 23,304 rows / 11,475 facility codes with
+  coordinates when tested), `csv/res.csv` (residential institutions, 2,205
+  rows with open beds / current residents), `csv/ccare.csv` (community care
+  stations, 3,967 rows). The same ABC dataset is on data.gov.tw as 88270;
+  its API required an Authorization key when tested, so this tool fetches
+  the MOHW map CSVs directly.
+- Dept. of Household Registration ODRP014 (population by single year of
+  age), keyless API, aggregated to county 65+ population. Each page took
+  40+ seconds when tested, so it is fetched in the background and cached in
+  `data/population.json`; gap columns read "cannot judge" until ready.
+- 1966 Long-term Care Hotline <https://1966.gov.tw/> (hours as shown on the
+  official site when tested).
+
+### Quick start
+```bash
+cargo run --release        # http://127.0.0.1:8933 (no key needed)
+```
+Or run the Release binary. See `systemd/` for socket activation
+(idle-exit after 600s; `IDLE_TIMEOUT_SECS=0` disables it).
+
+### Honest limits
+- Unofficial tool; gap hints compare against the median only and say
+  nothing about adequacy or quality
+- Upstream failure, pending population data or missing fields always mean
+  "cannot judge", never "safe"
+- Contracted unit counts are not delivered capacity (staffing, caseloads
+  and waiting lists are not included); bed occupancy may lag
+- E-mail, person-in-charge and other personal-data fields are dropped,
+  never returned or stored; only public facility service phones are kept
+- Binds 127.0.0.1 with no login; do not expose directly to the internet
+
+Creator: HHHuang. See also the [Taiwan Water Open Series](https://github.com/thorughbred78ai-svg/taiwan-water-open-series).

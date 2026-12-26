@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taiwan Long-term Care Gap Map</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1c2430;--muted:#5b6774;--line:#dde3ea;--accent:#0e7c66;--warn:#b45309;--bad:#b91c1c}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink)}
+header{background:var(--accent);color:#fff;padding:18px 20px}
+header h1{margin:0 0 4px;font-size:22px}header p{margin:0;opacity:.92;font-size:14px}
+.hotline{background:#fff7ed;border-bottom:1px solid #fed7aa;padding:10px 20px;font-size:15px}
+.hotline b{font-size:20px;color:var(--warn)}
+main{max-width:1180px;margin:0 auto;padding:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+select,input,button{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff}
+button{background:var(--accent);color:#fff;border-color:var(--accent);cursor:pointer}
+button.ghost{background:#fff;color:var(--ink)}
+.stats{display:flex;flex-wrap:wrap;gap:12px}
+.stat{flex:1 1 150px;background:#eef7f4;border-radius:10px;padding:12px}
+.stat .n{font-size:24px;font-weight:700}.stat .l{color:var(--muted);font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+.wrap{overflow-x:auto}
+.hint{color:var(--warn);font-weight:600}.unknown{color:var(--muted)}
+canvas{width:100%;height:440px;background:#eaf2f8;border-radius:10px}
+ul{list-style:none;margin:0;padding:0}li{padding:9px 4px;border-bottom:1px solid var(--line);font-size:14px}
+.tag{display:inline-block;background:#e0f2ec;color:#065f46;border-radius:999px;padding:1px 8px;margin-right:4px;font-size:12px}
+small{color:var(--muted)}a{color:var(--accent)}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="t-title"></h1>
+  <p id="t-subtitle"></p>
+</header>
+<div class="hotline" id="t-hotline"></div>
+<main>
+  <section class="card">
+    <div class="controls">
+      <select id="county"></select>
+      <select id="category"></select>
+      <select id="source"></select>
+      <input id="q" type="search">
+      <button id="search"></button>
+      <button id="lang" class="ghost"></button>
+      <a id="csv-summary" href="/api/summary.csv"></a>
+      <a id="csv-facilities" href="/api/facilities.csv"></a>
+      <a id="geojson" href="/api/geojson" target="_blank" rel="noopener">GeoJSON</a>
+    </div>
+    <p><small id="t-note"></small></p>
+    <div class="stats" id="stats"></div>
+  </section>
+  <section class="card">
+    <h2 id="t-map-title"></h2>
+    <canvas id="map" width="1120" height="440"></canvas>
+    <p><small id="t-map-note"></small></p>
+  </section>
+  <section class="card">
+    <h2 id="t-table-title"></h2>
+    <div class="wrap"><table id="summary"></table></div>
+  </section>
+  <section class="card">
+    <h2 id="t-list-title"></h2>
+    <p><small id="list-meta"></small></p>
+    <ul id="list"></ul>
+  </section>
+  <footer><small id="t-footer"></small></footer>
+</main>
+<script>
+const I18N = {
+zh:{title:"台灣長照資源缺口地圖",subtitle:"ABC 據點／日間照顧／居家服務量能 vs 老年人口（免金鑰、本機執行）",
+hotline:'長照專線 <b>1966</b>：週一至週五 8:30-12:00、13:30-17:30，前 5 分鐘免費。申請長照評估與服務請撥 1966，正式資訊以 <a href="https://1966.gov.tw/" target="_blank" rel="noopener">1966.gov.tw</a> 為準。',
+note:"缺口提示：每萬名 65 歲以上長者的單位數低於全國中位數，僅為相對比較提示，不是充足性或品質認定。人口資料未就緒或缺漏時標示「無法判讀」，不代表安全或充足。電子郵件等個資欄位已丟棄。",
+allCounties:"全部縣市",allCategories:"全部服務類別",allSources:"全部來源",search:"查詢",langBtn:"English",
+qPh:"搜尋機構名稱／地址／代碼",csvSummary:"縣市彙總 CSV",csvFacilities:"機構清單 CSV",
+mapTitle:"GIS 點位圖",mapNote:"點位依經緯度繪製（篩選後最多 2,000 點）；無座標機構不顯示於圖上，但仍計入彙總。",
+tableTitle:"縣市彙總：量能 vs 老年人口",listTitle:"機構清單",
+loading:"載入中…",cannotJudge:"無法判讀",belowMedian:"低於中位數（相對缺口提示）",atAbove:"達中位數以上",
+popLoading:"老年人口資料背景抓取中（戶政司 ODRP014），就緒前缺口欄位為無法判讀。",
+stats:["ABC 特約單位","住宿式機構","社區照顧關懷據點","人口統計年月（民國）"],
+cols:["縣市","ABC單位","A","B","C","日照","居家","住宿床數","床位使用率%","關懷據點","65+人口","老年占比%","日照/萬長者","居家/萬長者","床數/萬長者","缺口提示（日照/居家/床）"],
+footer:"Creator: HHHuang．非官方工具．資料：衛福部長照服務資源地理地圖、內政部戶政司 ODRP014．本機 127.0.0.1 無登入，勿直接公開至網際網路。",
+shown:(a,b)=>`顯示 ${a} / 共 ${b} 筆`,noData:"查無符合機構（無法判讀不代表沒有服務，請撥 1966 或查官方地圖）。",
+cats:{daycare:"日間照顧",home_care:"居家服務",small_multi:"小規模多機能",family_foster:"家庭托顧",group_home:"團體家屋",alley_station:"巷弄長照站",case_mgmt:"個案管理",transport:"交通接送",respite:"喘息服務",assistive:"輔具及居家無障礙",professional:"專業照護",meal:"營養餐飲",bath:"到宅沐浴車",home_doctor:"居家失能家庭醫師",residential:"住宿式機構",community_station:"社區照顧關懷據點"},
+sources:{abc:"ABC 特約單位",residential:"住宿式機構",ccare:"社區照顧關懷據點"}},
+en:{title:"Taiwan Long-term Care Gap Map",subtitle:"ABC sites / day care / home-care capacity vs elderly population (keyless, local-first)",
+hotline:'Long-term Care Hotline <b>1966</b>: Mon-Fri 08:30-12:00, 13:30-17:30, first 5 minutes free. Call 1966 to apply for assessment and services; see <a href="https://1966.gov.tw/" target="_blank" rel="noopener">1966.gov.tw</a> for official information.',
+note:"Gap hint: units per 10,000 residents aged 65+ below the national median is a relative comparison hint only, not an adequacy or quality finding. Missing population data is shown as cannot judge, never as safe or sufficient. E-mail and other personal-data fields are dropped.",
+allCounties:"All counties",allCategories:"All service categories",allSources:"All sources",search:"Search",langBtn:"ZH / Chinese",
+qPh:"Search by facility code",csvSummary:"County summary CSV",csvFacilities:"Facility list CSV",
+mapTitle:"GIS point map",mapNote:"Points plotted by longitude/latitude (up to 2,000 after filtering). Facilities without coordinates are omitted from the map but still counted in the summary.",
+tableTitle:"County summary: capacity vs elderly population",listTitle:"Facilities",
+loading:"Loading...",cannotJudge:"Cannot judge",belowMedian:"Below median (relative gap hint)",atAbove:"At or above median",
+popLoading:"Elderly population is loading in the background (Household Registration ODRP014); gap columns read cannot judge until ready.",
+stats:["ABC contracted units","Residential institutions","Community care stations","Population month (ROC)"],
+cols:["County","ABC units","A","B","C","Day care","Home care","Residential beds","Bed occupancy %","Community stations","Population 65+","Elderly share %","Day care /10k elderly","Home care /10k elderly","Beds /10k elderly","Gap hints (day/home/beds)"],
+footer:"Creator: HHHuang. Unofficial tool. Data: MOHW Long-term Care Resource GIS and Dept. of Household Registration ODRP014. Binds 127.0.0.1 with no login; do not expose directly to the internet.",
+shown:(a,b)=>`Showing ${a} of ${b}`,noData:"No matching facilities (cannot judge does not mean no service exists; call 1966 or check the official map).",
+cats:{daycare:"Day care",home_care:"Home care",small_multi:"Small-scale multi-function",family_foster:"Family foster care",group_home:"Group home",alley_station:"Alley long-term care station",case_mgmt:"Case management",transport:"Transport",respite:"Respite care",assistive:"Assistive devices / home accessibility",professional:"Professional care",meal:"Meal service",bath:"Mobile bath service",home_doctor:"Home doctor for disabled elderly",residential:"Residential institution",community_station:"Community care station"},
+sources:{abc:"ABC contracted units",residential:"Residential institutions",ccare:"Community care stations"}}
+};
+let lang = localStorage.getItem("tlc-lang") || "zh";
+let summary = null;
+const $ = id => document.getElementById(id);
+const t = () => I18N[lang];
+const fmt = v => v === null || v === undefined ? "—" : Number(v).toLocaleString("en-US");
+
+function hintText(h){
+  if(h === "below_median_gap_hint") return `<span class="hint">${t().belowMedian}</span>`;
+  if(h === "at_or_above_median") return t().atAbove;
+  return `<span class="unknown">${t().cannotJudge}</span>`;
+}
+
+function applyStatic(){
+  document.documentElement.lang = lang === "zh" ? "zh-Hant" : "en";
+  document.title = t().title;
+  $("t-title").textContent = t().title;
+  $("t-subtitle").textContent = t().subtitle;
+  $("t-hotline").innerHTML = t().hotline;
+  $("t-note").textContent = t().note;
+  $("search").textContent = t().search;
+  $("lang").textContent = t().langBtn;
+  $("q").placeholder = t().qPh;
+  $("csv-summary").textContent = t().csvSummary;
+  $("csv-facilities").textContent = t().csvFacilities;
+  $("t-map-title").textContent = t().mapTitle;
+  $("t-map-note").textContent = t().mapNote;
+  $("t-table-title").textContent = t().tableTitle;
+  $("t-list-title").textContent = t().listTitle;
+  $("t-footer").textContent = t().footer;
+  const countySel = $("county"), catSel = $("category"), srcSel = $("source");
+  const cv = countySel.value, kv = catSel.value, sv = srcSel.value;
+  countySel.innerHTML = `<option value="">${t().allCounties}</option>` +
+    (summary ? summary.counties.map(c =>
+      `<option value="${c.county_code}">${lang === "zh" ? c.county_zh : c.county_en}</option>`).join("") : "");
+  catSel.innerHTML = `<option value="">${t().allCategories}</option>` +
+    Object.entries(t().cats).map(([k,v]) => `<option value="${k}">${v}</option>`).join("");
+  srcSel.innerHTML = `<option value="">${t().allSources}</option>` +
+    Object.entries(t().sources).map(([k,v]) => `<option value="${k}">${v}</option>`).join("");
+  countySel.value = cv; catSel.value = kv; srcSel.value = sv;
+}
+
+function renderSummary(){
+  if(!summary) return;
+  const pop = summary.population;
+  const vals = [summary.totals.abc_facilities, summary.totals.residential_institutions,
+    summary.totals.community_stations, pop.ym_roc || t().cannotJudge];
+  $("stats").innerHTML = vals.map((v,i) =>
+    `<div class="stat"><div class="n">${typeof v === "number" ? fmt(v) : v}</div><div class="l">${t().stats[i]}</div></div>`).join("") +
+    (pop.status !== "ready" ? `<p class="unknown">${t().popLoading}</p>` : "");
+  const head = "<tr>" + t().cols.map(c => `<th>${c}</th>`).join("") + "</tr>";
+  const rows = summary.counties.map(c => `<tr>
+    <td>${lang === "zh" ? c.county_zh : c.county_en}</td><td>${fmt(c.abc_total)}</td>
+    <td>${fmt(c.a_sites)}</td><td>${fmt(c.b_sites)}</td><td>${fmt(c.c_sites)}</td>
+    <td>${fmt(c.categories.daycare)}</td><td>${fmt(c.categories.home_care)}</td>
+    <td>${fmt(c.beds)}</td><td>${fmt(c.occupancy_pct)}</td><td>${fmt(c.community_stations)}</td>
+    <td>${fmt(c.elderly_65plus)}</td><td>${fmt(c.elderly_share_pct)}</td>
+    <td>${fmt(c.daycare_per_10k_elderly)}</td><td>${fmt(c.home_care_per_10k_elderly)}</td>
+    <td>${fmt(c.beds_per_10k_elderly)}</td>
+    <td>${hintText(c.gap_hints.daycare)} / ${hintText(c.gap_hints.home_care)} / ${hintText(c.gap_hints.beds)}</td></tr>`).join("");
+  $("summary").innerHTML = head + rows;
+}
+
+function drawMap(facilities){
+  const cv = $("map"), ctx = cv.getContext("2d");
+  ctx.clearRect(0,0,cv.width,cv.height);
+  const pts = facilities.filter(f => f.lon && f.lat);
+  const colors = {abc:"#0e7c66",residential:"#7c3aed",ccare:"#d97706"};
+  for(const f of pts){
+    const x = (f.lon - 118.0) / (122.1 - 118.0) * cv.width;
+    const y = cv.height - (f.lat - 21.8) / (25.4 - 21.8) * cv.height;
+    ctx.fillStyle = colors[f.source] || "#333";
+    ctx.beginPath(); ctx.arc(x, y, 2.2, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+async function loadFacilities(){
+  const p = new URLSearchParams({limit:"2000"});
+  if($("county").value) p.set("county", $("county").value);
+  if($("category").value) p.set("category", $("category").value);
+  if($("source").value) p.set("source", $("source").value);
+  if($("q").value.trim()) p.set("q", $("q").value.trim());
+  $("csv-facilities").href = "/api/facilities.csv?" + p.toString();
+  $("geojson").href = "/api/geojson?" + p.toString();
+  const r = await fetch("/api/facilities?" + p.toString());
+  const j = await r.json();
+  const facs = j.facilities || [];
+  drawMap(facs);
+  $("list-meta").textContent = t().shown(Math.min(facs.length, 100), j.total ?? 0);
+  $("list").innerHTML = facs.length ? facs.slice(0,100).map(f => {
+    const tags = f.categories.map(c => `<span class="tag">${t().cats[c] || c}</span>`).join("");
+    if(lang === "en"){
+      // English mode: code + translated fields only, no CJK facility names/addresses.
+      return `<li><b>${f.code}</b> ${tags}<br><small>${f.county_en}${f.abc ? " · " + f.abc : ""}${f.phone ? " · " + f.phone.replace(/[^0-9+()\-# ]/g,"") : ""}${f.beds ? " · beds " + f.beds : ""}</small></li>`;
+    }
+    return `<li><b>${f.name}</b> ${tags}<br><small>${f.county_zh}${f.abc ? " · " + f.abc + "據點" : ""} · ${f.address}${f.phone ? " · " + f.phone : ""}${f.beds ? " · 開放床數 " + f.beds : ""}</small></li>`;
+  }).join("") : `<li>${t().noData}</li>`;
+}
+
+async function loadAll(){
+  applyStatic();
+  $("list-meta").textContent = t().loading;
+  const r = await fetch("/api/summary");
+  summary = await r.json();
+  applyStatic(); renderSummary();
+  await loadFacilities();
+  if(summary.population && summary.population.status !== "ready"){
+    setTimeout(loadAll, 30000); // population background fetch; refresh once ready
+  }
+}
+$("search").addEventListener("click", loadFacilities);
+$("county").addEventListener("change", loadFacilities);
+$("category").addEventListener("change", loadFacilities);
+$("source").addEventListener("change", loadFacilities);
+$("lang").addEventListener("click", () => {
+  lang = lang === "zh" ? "en" : "zh";
+  localStorage.setItem("tlc-lang", lang);
+  applyStatic(); renderSummary(); loadFacilities();
+});
+loadAll();
+</script>
+</body>
+</html>
