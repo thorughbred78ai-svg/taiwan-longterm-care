@@ -1,3 +1,19 @@
+# Taiwan Long-term Care Gap Map — Where care capacity falls short
+
+> **Pain point:** Families cannot see whether day care and home care exist near their elders. This maps 17k+ care sites against elderly population by county and district, with the 1966 hotline.
+
+[English](#english) | [繁體中文](#zh-tw)
+
+**One-line install:** `git clone https://github.com/thorughbred78ai-svg/taiwan-longterm-care && cd taiwan-longterm-care && cargo run --release → http://127.0.0.1:8933`
+
+![screenshot](docs/screenshot.png)
+
+**Ecosystem:** [Taiwan GIS AI](https://github.com/thorughbred78ai-svg/taiwan-gis-ai) · [Gov Data MCP](https://github.com/thorughbred78ai-svg/taiwan-gov-data-mcp) · [Showcase](https://thorughbred78ai-svg.github.io/)
+
+---
+
+<a id="zh-tw"></a>
+
 # 台灣長照資源缺口地圖 / Taiwan Long-term Care Gap Map
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
