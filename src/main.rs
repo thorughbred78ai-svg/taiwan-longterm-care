@@ -23,6 +23,9 @@
 // 缺口：每萬名長者單位數低於全國中位數僅為「相對缺口提示」，不是服務
 //       品質或充足性認定；人口或量能資料缺漏一律「無法判讀」，不標安全。
 // 上游抓取以系統 curl 子程序進行（與同系列專案一致）。
+// OGC API - Features（/ogc）+ WFS 2.0（/wfs）+ WMS 1.3（/wms）：
+//       collections 含全部機構點位、ABC／住宿／關懷據點與 14 類服務；
+//       大量點位以 bbox＋分頁（limit/offset、count/startIndex）查詢。
 // 本機 127.0.0.1 無登入，勿直接公開至網際網路。
 
 #[cfg(feature = "mimalloc")]
@@ -30,7 +33,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Json, Response},
     routing::get,
@@ -45,7 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const INDEX: &str = include_str!("index.html");
 const GIS_BASE: &str = "https://ltcpgis.mohw.gov.tw/csv";
 const RIS_BASE: &str = "https://www.ris.gov.tw/rs-opendata/api/v1/datastore/ODRP014";
-const APP_UA: &str = "Mozilla/5.0 (compatible; taiwan-longterm-care/1.0.1; open source)";
+const APP_UA: &str = "Mozilla/5.0 (compatible; taiwan-longterm-care/1.2.0; open source)";
 const FACILITY_TTL_SECS: u64 = 6 * 3600;
 const POP_TTL_SECS: u64 = 24 * 3600;
 
@@ -1196,6 +1199,614 @@ async fn api_sources(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+// ---- v1.2.0 OGC API - Features / WFS 2.0 / WMS 1.3 ----
+//
+// Collections: `facilities` (all ~17k points), `abc`, `residential`,
+// `community_station`, plus the 14 contracted-service categories. A facility
+// with several contracted services appears in each of its category
+// collections, so category counts sum to more than the facility total.
+// Large point counts are handled by pagination everywhere: OGC items
+// default limit=100 (max 1000) with next/prev links and numberMatched;
+// WFS GetFeature count default 1000 (max 5000) + startIndex, and
+// resultType=hits returns the count only. Use bbox to narrow before paging.
+// Facilities without valid Taiwan coordinates keep geometry=null in
+// OGC/WFS output, are excluded by any bbox filter, and are not drawn by WMS;
+// absence of a point never means no service exists (cannot judge).
+
+const OGC_COLLECTIONS: &[&str] = &[
+    "facilities", "abc", "residential", "community_station",
+    "daycare", "home_care", "small_multi", "family_foster", "group_home",
+    "alley_station", "case_mgmt", "transport", "respite", "assistive",
+    "professional", "meal", "bath", "home_doctor",
+];
+
+fn ogc_collection_title(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "facilities" => ("全部長照機構點位", "All long-term care facility points"),
+        "abc" => ("長照 ABC 據點", "Long-term care ABC sites"),
+        "residential" => ("住宿式機構", "Residential institutions"),
+        "community_station" => ("社區照顧關懷據點", "Community care stations"),
+        "daycare" => ("日間照顧", "Day care"),
+        "home_care" => ("居家服務", "Home care"),
+        "small_multi" => ("小規模多機能", "Small-scale multi-function care"),
+        "family_foster" => ("家庭托顧", "Family foster care"),
+        "group_home" => ("團體家屋", "Group homes"),
+        "alley_station" => ("巷弄長照站", "Alley long-term care stations"),
+        "case_mgmt" => ("個案管理", "Case management"),
+        "transport" => ("交通接送", "Transportation"),
+        "respite" => ("喘息服務", "Respite care"),
+        "assistive" => ("輔具服務", "Assistive devices"),
+        "professional" => ("專業照護", "Professional care"),
+        "meal" => ("營養餐飲", "Meal service"),
+        "bath" => ("沐浴車", "Bathing vehicle"),
+        "home_doctor" => ("家庭醫師", "Home doctor"),
+        _ => ("", ""),
+    }
+}
+
+fn in_collection(f: &Facility, id: &str) -> bool {
+    match id {
+        "facilities" => true,
+        "abc" => f.source == "abc",
+        "residential" => f.source == "residential",
+        "community_station" => f.source == "ccare",
+        _ => f.categories.iter().any(|c| c == id),
+    }
+}
+
+/// Stable feature id; source prefix avoids cross-source code collisions.
+fn feature_id(f: &Facility) -> String {
+    if f.code.is_empty() {
+        format!("{}:{}", f.source, f.name)
+    } else {
+        format!("{}:{}", f.source, f.code)
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// Parse "minx,miny,maxx,maxy" (extra CRS element tolerated, ignored here).
+fn parse_bbox(s: &str) -> Option<(f64, f64, f64, f64)> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let v: Option<Vec<f64>> = parts[..4].iter().map(|x| x.trim().parse().ok()).collect();
+    let v = v?;
+    if v.iter().all(|x| x.is_finite()) && v[0] < v[2] && v[1] < v[3] {
+        Some((v[0], v[1], v[2], v[3]))
+    } else {
+        None
+    }
+}
+
+fn facility_in_bbox(f: &Facility, bb: Option<(f64, f64, f64, f64)>) -> bool {
+    match bb {
+        None => true,
+        Some((minx, miny, maxx, maxy)) => match (f.lon, f.lat) {
+            (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat) => {
+                lon >= minx && lon <= maxx && lat >= miny && lat <= maxy
+            }
+            _ => false,
+        },
+    }
+}
+
+fn facility_feature(f: &Facility) -> Value {
+    let geometry = match (f.lon, f.lat) {
+        (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat) => {
+            json!({"type": "Point", "coordinates": [lon, lat]})
+        }
+        _ => Value::Null,
+    };
+    json!({
+        "type": "Feature",
+        "id": feature_id(f),
+        "geometry": geometry,
+        "properties": {
+            "code": f.code, "name": f.name, "kind": f.kind,
+            "county_code": f.county_code, "county_zh": f.county_zh,
+            "county_en": f.county_en, "district_code": f.district_code,
+            "district_zh": f.district_zh, "address": f.address,
+            "abc": f.abc, "source": f.source, "categories": f.categories,
+            "services": f.services, "phone": f.phone,
+            "beds": f.beds, "residents": f.residents,
+        }
+    })
+}
+
+fn collection_json(id: &str, facilities: &[Facility]) -> Value {
+    let (zh, en) = ogc_collection_title(id);
+    let rows: Vec<&Facility> = facilities.iter().filter(|f| in_collection(f, id)).collect();
+    let with_coords = rows.iter()
+        .filter(|f| matches!((f.lon, f.lat), (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat)))
+        .count();
+    json!({
+        "id": id,
+        "title": format!("{en} / {zh}"),
+        "description": "MOHW long-term care facility points. A facility with several contracted services appears in each of its category collections. Points without valid Taiwan coordinates have null geometry and are excluded by bbox/WMS; absence never means no service (cannot judge).",
+        "itemType": "feature",
+        "crs": ["http://www.opengis.net/def/crs/OGC/1.3/CRS84"],
+        "extent": {"spatial": {"bbox": [[118.0, 21.0, 122.1, 26.5]],
+            "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84"}},
+        "numberMatched": rows.len(),
+        "withCoordinates": with_coords,
+        "links": [
+            {"href": format!("/ogc/collections/{id}/items"), "rel": "items",
+             "type": "application/geo+json", "title": "Features"},
+            {"href": format!("/ogc/collections/{id}"), "rel": "self",
+             "type": "application/json"}
+        ]
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct OgcQ {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    bbox: Option<String>,
+    county: Option<String>,
+    district: Option<String>,
+    q: Option<String>,
+}
+
+/// Select one collection's facilities with county/district/q/bbox filters.
+/// Returns Err on a malformed bbox instead of silently ignoring it.
+fn ogc_select<'a>(
+    facilities: &'a [Facility],
+    id: &str,
+    q: &OgcQ,
+) -> Result<Vec<&'a Facility>, String> {
+    let bb = match &q.bbox {
+        Some(s) => Some(parse_bbox(s).ok_or_else(|| format!("invalid bbox: {s}"))?),
+        None => None,
+    };
+    let fq = FacilityQuery {
+        county: q.county.clone(),
+        district: q.district.clone(),
+        q: q.q.clone(),
+        ..Default::default()
+    };
+    // Reuse the keyword/county/district semantics of /api/facilities.
+    let needle = fq.q.clone().unwrap_or_default();
+    let needle_lc = needle.to_lowercase();
+    Ok(facilities
+        .iter()
+        .filter(|f| in_collection(f, id))
+        .filter(|f| {
+            fq.county.as_ref().map(|c| &f.county_code == c || &f.county_zh == c).unwrap_or(true)
+                && fq.district.as_ref()
+                    .map(|d| &f.district_code == d || &f.district_zh == d)
+                    .unwrap_or(true)
+                && (needle.is_empty()
+                    || (needle.contains("日照") && f.categories.iter().any(|c| c == "daycare"))
+                    || (needle.contains("關懷據點")
+                        && f.categories.iter().any(|c| c == "community_station"))
+                    || (needle.contains("住宿") && f.categories.iter().any(|c| c == "residential"))
+                    || (needle.contains("居家") && f.categories.iter().any(|c| c == "home_care"))
+                    || f.name.contains(&needle)
+                    || f.address.contains(&needle)
+                    || f.district_zh.contains(&needle)
+                    || f.county_zh.contains(&needle)
+                    || f.phone.contains(&needle)
+                    || f.services.iter().any(|s| s.contains(&needle))
+                    || f.code.to_lowercase().contains(&needle_lc)
+                    || f.county_en.to_lowercase().contains(&needle_lc)
+                    || f.categories.iter().any(|c| c.contains(&needle_lc)))
+        })
+        .filter(|f| facility_in_bbox(f, bb))
+        .collect())
+}
+
+fn ogc_problem(status: StatusCode, code: &str, description: &str) -> Response {
+    (status, Json(json!({"code": code, "description": description}))).into_response()
+}
+
+fn ogc_upstream_error(state: &Arc<AppState>) -> Option<Response> {
+    ensure_facilities(state).err().map(|e| {
+        ogc_problem(
+            StatusCode::BAD_GATEWAY,
+            "UpstreamUnavailable",
+            &format!("cannot_judge: {e}"),
+        )
+    })
+}
+
+async fn ogc_landing() -> Json<Value> {
+    Json(json!({
+        "title": "Taiwan Long-term Care OGC API - Features",
+        "description": "MOHW long-term care facility points (ABC sites, residential institutions, community care stations, 14 contracted-service categories) as OGC collections. Default page size is 100 (max 1000); use bbox plus limit/offset for the ~17k points. Absence of a point never means no service (cannot judge). Apply for care via the 1966 hotline.",
+        "links": [
+            {"href": "/ogc", "rel": "self", "type": "application/json"},
+            {"href": "/ogc/conformance", "rel": "conformance", "type": "application/json"},
+            {"href": "/ogc/collections", "rel": "data", "type": "application/json"},
+            {"href": "/wfs?service=WFS&version=2.0.0&request=GetCapabilities",
+             "rel": "wfs", "type": "application/xml"},
+            {"href": "/wms?service=WMS&version=1.3.0&request=GetCapabilities",
+             "rel": "wms", "type": "application/xml"}
+        ]
+    }))
+}
+
+async fn ogc_conformance() -> Json<Value> {
+    Json(json!({"conformsTo": [
+        "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/core",
+        "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/oas30",
+        "http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/geojson"
+    ]}))
+}
+
+async fn ogc_collections(State(state): State<Arc<AppState>>) -> Response {
+    if let Some(r) = ogc_upstream_error(&state) {
+        return r;
+    }
+    let d = state.data.lock().unwrap();
+    let cols: Vec<Value> = OGC_COLLECTIONS.iter()
+        .map(|c| collection_json(c, &d.facilities)).collect();
+    Json(json!({"collections": cols,
+        "links": [{"href": "/ogc/collections", "rel": "self", "type": "application/json"}]}))
+        .into_response()
+}
+
+async fn ogc_collection(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if !OGC_COLLECTIONS.contains(&id.as_str()) {
+        return ogc_problem(StatusCode::NOT_FOUND, "NotFound", "unknown collection");
+    }
+    if let Some(r) = ogc_upstream_error(&state) {
+        return r;
+    }
+    let d = state.data.lock().unwrap();
+    Json(collection_json(&id, &d.facilities)).into_response()
+}
+
+async fn ogc_items(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<OgcQ>,
+) -> Response {
+    if !OGC_COLLECTIONS.contains(&id.as_str()) {
+        return ogc_problem(StatusCode::NOT_FOUND, "NotFound", "unknown collection");
+    }
+    if let Some(r) = ogc_upstream_error(&state) {
+        return r;
+    }
+    let d = state.data.lock().unwrap();
+    let rows = match ogc_select(&d.facilities, &id, &q) {
+        Ok(r) => r,
+        Err(e) => return ogc_problem(StatusCode::BAD_REQUEST, "InvalidParameterValue", &e),
+    };
+    let matched = rows.len();
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let offset = q.offset.unwrap_or(0);
+    let page: Vec<Value> = rows.iter().skip(offset).take(limit)
+        .map(|f| facility_feature(f)).collect();
+    let returned = page.len();
+    // Preserve active filters in pagination links.
+    let mut extra = String::new();
+    if let Some(v) = &q.bbox { extra.push_str(&format!("&bbox={v}")); }
+    if let Some(v) = &q.county { extra.push_str(&format!("&county={v}")); }
+    if let Some(v) = &q.district { extra.push_str(&format!("&district={v}")); }
+    if let Some(v) = &q.q { extra.push_str(&format!("&q={v}")); }
+    let mut links = vec![json!({
+        "href": format!("/ogc/collections/{id}/items?limit={limit}&offset={offset}{extra}"),
+        "rel": "self", "type": "application/geo+json"})];
+    if offset + returned < matched {
+        links.push(json!({
+            "href": format!("/ogc/collections/{id}/items?limit={limit}&offset={}{extra}",
+                offset + returned),
+            "rel": "next", "type": "application/geo+json"}));
+    }
+    if offset > 0 {
+        links.push(json!({
+            "href": format!("/ogc/collections/{id}/items?limit={limit}&offset={}{extra}",
+                offset.saturating_sub(limit)),
+            "rel": "prev", "type": "application/geo+json"}));
+    }
+    ([(header::CONTENT_TYPE, "application/geo+json")],
+     Json(json!({"type": "FeatureCollection", "features": page,
+        "numberMatched": matched, "numberReturned": returned, "links": links})))
+        .into_response()
+}
+
+async fn ogc_item(
+    State(state): State<Arc<AppState>>,
+    Path((id, fid)): Path<(String, String)>,
+) -> Response {
+    if !OGC_COLLECTIONS.contains(&id.as_str()) {
+        return ogc_problem(StatusCode::NOT_FOUND, "NotFound", "unknown collection");
+    }
+    if let Some(r) = ogc_upstream_error(&state) {
+        return r;
+    }
+    let d = state.data.lock().unwrap();
+    match d.facilities.iter()
+        .find(|f| in_collection(f, &id) && (feature_id(f) == fid || f.code == fid))
+    {
+        Some(f) => ([(header::CONTENT_TYPE, "application/geo+json")],
+                    Json(facility_feature(f))).into_response(),
+        None => ogc_problem(StatusCode::NOT_FOUND, "NotFound", "unknown feature"),
+    }
+}
+
+fn kv_lower(q: &HashMap<String, String>) -> HashMap<String, String> {
+    q.iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect()
+}
+
+fn xml_response(body: String) -> Response {
+    ([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], body).into_response()
+}
+
+fn ows_exception(status: StatusCode, msg: &str) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ows:ExceptionReport xmlns:ows=\"http://www.opengis.net/ows/1.1\" version=\"1.1.0\"><ows:Exception exceptionCode=\"InvalidParameterValue\"><ows:ExceptionText>{}</ows:ExceptionText></ows:Exception></ows:ExceptionReport>",
+        xml_escape(msg))).into_response()
+}
+
+/// WFS bbox is lon,lat for CRS84; a trailing EPSG:4326 CRS element means
+/// the client sent lat,lon axis order, so swap back to lon,lat.
+fn wfs_bbox(s: &str) -> Option<(f64, f64, f64, f64)> {
+    let bb = parse_bbox(s)?;
+    if s.to_uppercase().contains("4326") {
+        Some((bb.1, bb.0, bb.3, bb.2))
+    } else {
+        Some(bb)
+    }
+}
+
+async fn wfs(
+    State(state): State<Arc<AppState>>,
+    Query(raw): Query<HashMap<String, String>>,
+) -> Response {
+    let q = kv_lower(&raw);
+    let req = q.get("request").map(|s| s.to_lowercase()).unwrap_or_default();
+    match req.as_str() {
+        "getcapabilities" => {
+            let types: String = OGC_COLLECTIONS.iter().map(|c| {
+                let (zh, en) = ogc_collection_title(c);
+                format!("<FeatureType><Name>longtermcare:{c}</Name><Title>{} / {}</Title><DefaultCRS>urn:ogc:def:crs:OGC:1.3:CRS84</DefaultCRS><WGS84BoundingBox><LowerCorner>118.0 21.0</LowerCorner><UpperCorner>122.1 26.5</UpperCorner></WGS84BoundingBox></FeatureType>",
+                    xml_escape(en), xml_escape(zh))
+            }).collect();
+            xml_response(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><WFS_Capabilities xmlns=\"http://www.opengis.net/wfs/2.0\" xmlns:ows=\"http://www.opengis.net/ows/1.1\" xmlns:longtermcare=\"https://github.com/thorughbred78ai-svg/taiwan-longterm-care\" version=\"2.0.0\"><ows:ServiceIdentification><ows:Title>Taiwan Long-term Care WFS</ows:Title><ows:Abstract>MOHW long-term care facility points. GetFeature count defaults to 1000 (max 5000); page with startIndex and narrow with bbox. Absence never means no service (cannot judge).</ows:Abstract></ows:ServiceIdentification><ows:OperationsMetadata><ows:Operation name=\"GetCapabilities\"/><ows:Operation name=\"DescribeFeatureType\"/><ows:Operation name=\"GetFeature\"/></ows:OperationsMetadata><FeatureTypeList>{types}</FeatureTypeList></WFS_Capabilities>"))
+        }
+        "describefeaturetype" => xml_response(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:longtermcare=\"https://github.com/thorughbred78ai-svg/taiwan-longterm-care\" targetNamespace=\"https://github.com/thorughbred78ai-svg/taiwan-longterm-care\" elementFormDefault=\"qualified\"><xsd:element name=\"feature\" type=\"longtermcare:FeatureType\"/><xsd:complexType name=\"FeatureType\"><xsd:sequence><xsd:element name=\"geometry\" type=\"gml:PointPropertyType\" minOccurs=\"0\"/><xsd:element name=\"code\" type=\"xsd:string\"/><xsd:element name=\"name\" type=\"xsd:string\"/><xsd:element name=\"source\" type=\"xsd:string\"/><xsd:element name=\"county_zh\" type=\"xsd:string\"/><xsd:element name=\"county_en\" type=\"xsd:string\"/><xsd:element name=\"district_zh\" type=\"xsd:string\"/><xsd:element name=\"abc\" type=\"xsd:string\"/><xsd:element name=\"categories\" type=\"xsd:string\"/><xsd:element name=\"services\" type=\"xsd:string\"/><xsd:element name=\"address\" type=\"xsd:string\"/><xsd:element name=\"phone\" type=\"xsd:string\"/><xsd:element name=\"beds\" type=\"xsd:long\" minOccurs=\"0\"/><xsd:element name=\"residents\" type=\"xsd:long\" minOccurs=\"0\"/></xsd:sequence></xsd:complexType></xsd:schema>".into()),
+        "getfeature" => {
+            let type_names = q.get("typenames").or_else(|| q.get("typename"))
+                .cloned().unwrap_or_else(|| "facilities".into());
+            let cols: Vec<String> = if type_names == "all" {
+                vec!["facilities".to_string()]
+            } else {
+                type_names.split(',')
+                    .map(|t| t.trim().rsplit(':').next().unwrap_or("").to_string()).collect()
+            };
+            if cols.iter().any(|c| !OGC_COLLECTIONS.contains(&c.as_str())) {
+                return ows_exception(StatusCode::BAD_REQUEST, "unknown typeNames");
+            }
+            if let Err(e) = ensure_facilities(&state) {
+                return ows_exception(StatusCode::BAD_GATEWAY, &format!("cannot_judge: {e}"));
+            }
+            let bb = match q.get("bbox") {
+                Some(s) => match wfs_bbox(s) {
+                    Some(b) => Some(b),
+                    None => return ows_exception(
+                        StatusCode::BAD_REQUEST, "invalid bbox"),
+                },
+                None => None,
+            };
+            let d = state.data.lock().unwrap();
+            let oq = OgcQ {
+                county: q.get("county").cloned(),
+                district: q.get("district").cloned(),
+                q: q.get("q").cloned(),
+                ..Default::default()
+            };
+            let mut rows: Vec<&Facility> = Vec::new();
+            for c in &cols {
+                match ogc_select(&d.facilities, c, &oq) {
+                    Ok(rs) => rows.extend(rs.into_iter()
+                        .filter(|f| facility_in_bbox(f, bb))),
+                    Err(e) => return ows_exception(StatusCode::BAD_REQUEST, &e),
+                }
+            }
+            if let Some(fid) = q.get("featureid").or_else(|| q.get("resourceid")) {
+                rows.retain(|f| &feature_id(f) == fid || &f.code == fid);
+            }
+            let matched = rows.len();
+            let hits_only = q.get("resulttype")
+                .map(|s| s.eq_ignore_ascii_case("hits")).unwrap_or(false);
+            let count = q.get("count").or_else(|| q.get("maxfeatures"))
+                .and_then(|s| s.parse::<usize>().ok()).unwrap_or(1000).clamp(1, 5000);
+            let start = q.get("startindex")
+                .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let page: Vec<&Facility> = if hits_only {
+                Vec::new()
+            } else {
+                rows.into_iter().skip(start).take(count).collect()
+            };
+            let fmt = q.get("outputformat").map(|s| s.to_lowercase()).unwrap_or_default();
+            if fmt.contains("json") {
+                let feats: Vec<Value> = page.iter().map(|f| facility_feature(f)).collect();
+                ([(header::CONTENT_TYPE, "application/geo+json")],
+                 Json(json!({"type": "FeatureCollection", "features": feats,
+                    "numberMatched": matched, "numberReturned": feats.len()})))
+                    .into_response()
+            } else {
+                let members: String = page.iter().map(|f| {
+                    let geom = match (f.lon, f.lat) {
+                        (Some(lon), Some(lat)) if valid_taiwan_coord(lon, lat) => format!(
+                            "<longtermcare:geometry><gml:Point srsName=\"urn:ogc:def:crs:OGC:1.3:CRS84\"><gml:pos>{lon} {lat}</gml:pos></gml:Point></longtermcare:geometry>"),
+                        _ => String::new(),
+                    };
+                    let beds = f.beds.map(|v| format!("<longtermcare:beds>{v}</longtermcare:beds>"))
+                        .unwrap_or_default();
+                    let residents = f.residents
+                        .map(|v| format!("<longtermcare:residents>{v}</longtermcare:residents>"))
+                        .unwrap_or_default();
+                    format!("<wfs:member><longtermcare:feature gml:id=\"{}\">{geom}<longtermcare:code>{}</longtermcare:code><longtermcare:name>{}</longtermcare:name><longtermcare:source>{}</longtermcare:source><longtermcare:county_zh>{}</longtermcare:county_zh><longtermcare:county_en>{}</longtermcare:county_en><longtermcare:district_zh>{}</longtermcare:district_zh><longtermcare:abc>{}</longtermcare:abc><longtermcare:categories>{}</longtermcare:categories><longtermcare:services>{}</longtermcare:services><longtermcare:address>{}</longtermcare:address><longtermcare:phone>{}</longtermcare:phone>{beds}{residents}</longtermcare:feature></wfs:member>",
+                        xml_escape(&feature_id(f)),
+                        xml_escape(&f.code), xml_escape(&f.name),
+                        xml_escape(&f.source), xml_escape(&f.county_zh),
+                        xml_escape(&f.county_en), xml_escape(&f.district_zh),
+                        xml_escape(&f.abc),
+                        xml_escape(&f.categories.join(";")),
+                        xml_escape(&f.services.join(";")),
+                        xml_escape(&f.address), xml_escape(&f.phone))
+                }).collect();
+                xml_response(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><wfs:FeatureCollection xmlns:wfs=\"http://www.opengis.net/wfs/2.0\" xmlns:gml=\"http://www.opengis.net/gml/3.2\" xmlns:longtermcare=\"https://github.com/thorughbred78ai-svg/taiwan-longterm-care\" numberMatched=\"{matched}\" numberReturned=\"{}\">{members}</wfs:FeatureCollection>", page.len()))
+            }
+        }
+        _ => ows_exception(StatusCode::BAD_REQUEST, "unsupported WFS request"),
+    }
+}
+
+fn wms_bbox(q: &HashMap<String, String>) -> Option<(f64, f64, f64, f64)> {
+    let bb = parse_bbox(q.get("bbox")?)?;
+    let crs = q.get("crs").or_else(|| q.get("srs"))
+        .map(|s| s.to_uppercase()).unwrap_or_default();
+    // WMS 1.3.0 EPSG:4326 axis order is lat,lon; CRS:84 is lon,lat.
+    if crs.contains("4326") { Some((bb.1, bb.0, bb.3, bb.2)) } else { Some(bb) }
+}
+
+fn wms_layers(q: &HashMap<String, String>) -> Vec<String> {
+    let raw = q.get("layers").or_else(|| q.get("query_layers"))
+        .cloned().unwrap_or_else(|| "facilities".into());
+    if raw == "all" {
+        vec!["facilities".to_string()]
+    } else {
+        raw.split(',').map(|t| t.trim().rsplit(':').next().unwrap_or("").to_string()).collect()
+    }
+}
+
+/// Point colour by source: ABC blue, residential red, community green.
+fn source_color(source: &str) -> (&'static str, (u8, u8, u8)) {
+    match source {
+        "residential" => ("#dc2626", (38, 38, 220)), // BGR for BMP
+        "ccare" => ("#16a34a", (74, 163, 22)),
+        _ => ("#0284c7", (199, 132, 2)),
+    }
+}
+
+async fn wms(
+    State(state): State<Arc<AppState>>,
+    Query(raw): Query<HashMap<String, String>>,
+) -> Response {
+    let q = kv_lower(&raw);
+    let req = q.get("request").map(|s| s.to_lowercase()).unwrap_or_default();
+    match req.as_str() {
+        "getcapabilities" => {
+            let layers: String = OGC_COLLECTIONS.iter().map(|c| {
+                let (zh, en) = ogc_collection_title(c);
+                format!("<Layer queryable=\"1\"><Name>{c}</Name><Title>{} / {}</Title><CRS>EPSG:4326</CRS><CRS>CRS:84</CRS><EX_GeographicBoundingBox><westBoundLongitude>118.0</westBoundLongitude><eastBoundLongitude>122.1</eastBoundLongitude><southBoundLatitude>21.0</southBoundLatitude><northBoundLatitude>26.5</northBoundLatitude></EX_GeographicBoundingBox></Layer>",
+                    xml_escape(en), xml_escape(zh))
+            }).collect();
+            xml_response(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><WMS_Capabilities xmlns=\"http://www.opengis.net/wms\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" version=\"1.3.0\"><Service><Name>WMS</Name><Title>Taiwan Long-term Care WMS</Title><Abstract>MOHW long-term care facility points as layers (ABC blue, residential red, community stations green). Narrow the bbox for dense areas; absence never means no service (cannot judge).</Abstract></Service><Capability><Request><GetCapabilities><Format>text/xml</Format></GetCapabilities><GetMap><Format>image/svg+xml</Format><Format>image/bmp</Format></GetMap><GetFeatureInfo><Format>application/json</Format></GetFeatureInfo></Request><Exception><Format>XML</Format></Exception><Layer><Title>Taiwan Long-term Care</Title><CRS>EPSG:4326</CRS><CRS>CRS:84</CRS>{layers}</Layer></Capability></WMS_Capabilities>"))
+        }
+        "getmap" | "getfeatureinfo" => {
+            let cols = wms_layers(&q);
+            if cols.iter().any(|c| !OGC_COLLECTIONS.contains(&c.as_str())) {
+                return ows_exception(StatusCode::BAD_REQUEST, "unknown layers");
+            }
+            let Some(bb) = wms_bbox(&q) else {
+                return ows_exception(StatusCode::BAD_REQUEST, "invalid bbox");
+            };
+            let width = q.get("width").and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(800).clamp(64, 2048);
+            let height = q.get("height").and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(600).clamp(64, 2048);
+            if let Err(e) = ensure_facilities(&state) {
+                return ows_exception(StatusCode::BAD_GATEWAY, &format!("cannot_judge: {e}"));
+            }
+            let d = state.data.lock().unwrap();
+            let rows: Vec<&Facility> = d.facilities.iter()
+                .filter(|f| cols.iter().any(|c| in_collection(f, c))
+                    && facility_in_bbox(f, Some(bb)))
+                .collect();
+            if req == "getfeatureinfo" {
+                let px = q.get("i").or_else(|| q.get("x"))
+                    .and_then(|s| s.parse::<f64>().ok()).unwrap_or(-1.0);
+                let py = q.get("j").or_else(|| q.get("y"))
+                    .and_then(|s| s.parse::<f64>().ok()).unwrap_or(-1.0);
+                let mut best: Option<(f64, Value)> = None;
+                for f in &rows {
+                    let (lon, lat) = (f.lon.unwrap(), f.lat.unwrap());
+                    let x = (lon - bb.0) / (bb.2 - bb.0) * width as f64;
+                    let y = (bb.3 - lat) / (bb.3 - bb.1) * height as f64;
+                    let dist = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
+                    if dist <= 12.0
+                        && best.as_ref().map(|(bd, _)| dist < *bd).unwrap_or(true)
+                    {
+                        best = Some((dist, facility_feature(f)));
+                    }
+                }
+                let feats: Vec<Value> = best.into_iter().map(|(_, f)| f).collect();
+                return Json(json!({"type": "FeatureCollection", "features": feats}))
+                    .into_response();
+            }
+            let fmt = q.get("format").map(|s| s.to_lowercase())
+                .unwrap_or_else(|| "image/svg+xml".into());
+            if fmt.contains("bmp") {
+                // 24-bit BMP point rendering (no image dependency).
+                let row_bytes = ((width * 3 + 3) / 4) * 4;
+                let img_size = row_bytes * height;
+                let mut bmp = Vec::with_capacity(54 + img_size);
+                bmp.extend_from_slice(b"BM");
+                bmp.extend_from_slice(&((54 + img_size) as u32).to_le_bytes());
+                bmp.extend_from_slice(&[0; 4]);
+                bmp.extend_from_slice(&54u32.to_le_bytes());
+                bmp.extend_from_slice(&40u32.to_le_bytes());
+                bmp.extend_from_slice(&(width as i32).to_le_bytes());
+                bmp.extend_from_slice(&(height as i32).to_le_bytes());
+                bmp.extend_from_slice(&1u16.to_le_bytes());
+                bmp.extend_from_slice(&24u16.to_le_bytes());
+                bmp.extend_from_slice(&[0; 24]);
+                bmp.extend_from_slice(&(img_size as u32).to_le_bytes());
+                bmp.extend_from_slice(&[0; 16]);
+                let mut pixels = vec![255u8; img_size];
+                for f in &rows {
+                    let (lon, lat) = (f.lon.unwrap(), f.lat.unwrap());
+                    let cx = ((lon - bb.0) / (bb.2 - bb.0) * width as f64) as i32;
+                    let cy = ((bb.3 - lat) / (bb.3 - bb.1) * height as f64) as i32;
+                    let (_, (b, g, r)) = source_color(&f.source);
+                    for dy in -3..=3 { for dx in -3..=3 {
+                        let (x, y) = (cx + dx, cy + dy);
+                        if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height
+                            && dx * dx + dy * dy <= 9
+                        {
+                            let row = height - 1 - y as usize;
+                            let i = row * row_bytes + x as usize * 3;
+                            pixels[i] = b; pixels[i + 1] = g; pixels[i + 2] = r;
+                        }
+                    } }
+                }
+                bmp.extend_from_slice(&pixels);
+                ([(header::CONTENT_TYPE, "image/bmp")], bmp).into_response()
+            } else if fmt.contains("svg") {
+                let circles: String = rows.iter().map(|f| {
+                    let (lon, lat) = (f.lon.unwrap(), f.lat.unwrap());
+                    let x = (lon - bb.0) / (bb.2 - bb.0) * width as f64;
+                    let y = (bb.3 - lat) / (bb.3 - bb.1) * height as f64;
+                    let (fill, _) = source_color(&f.source);
+                    format!("<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\" fill=\"{fill}\"><title>{} ({})</title></circle>",
+                        xml_escape(&f.name), xml_escape(&f.source))
+                }).collect();
+                ([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+                 format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\"><rect width=\"100%\" height=\"100%\" fill=\"#f0fdf4\"/>{circles}</svg>"))
+                    .into_response()
+            } else {
+                ows_exception(StatusCode::BAD_REQUEST,
+                    "unsupported format; use image/svg+xml or image/bmp")
+            }
+        }
+        _ => ows_exception(StatusCode::BAD_REQUEST, "unsupported WMS request"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let state = Arc::new(AppState {
@@ -1217,6 +1828,14 @@ async fn main() {
         .route("/api/summary.csv", get(api_summary_csv))
         .route("/api/hotline", get(api_hotline))
         .route("/api/sources", get(api_sources))
+        .route("/ogc", get(ogc_landing))
+        .route("/ogc/conformance", get(ogc_conformance))
+        .route("/ogc/collections", get(ogc_collections))
+        .route("/ogc/collections/{id}", get(ogc_collection))
+        .route("/ogc/collections/{id}/items", get(ogc_items))
+        .route("/ogc/collections/{id}/items/{fid}", get(ogc_item))
+        .route("/wfs", get(wfs))
+        .route("/wms", get(wms))
         .layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let st = activity_state.clone();
@@ -1425,5 +2044,84 @@ mod tests {
             assert!(ym.chars().all(|c| c.is_ascii_digit()));
         }
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn ogc_collections_and_membership() {
+        assert_eq!(OGC_COLLECTIONS.len(), 18);
+        for c in CATEGORIES {
+            assert!(OGC_COLLECTIONS.contains(c), "missing {c}");
+            let (zh, en) = ogc_collection_title(c);
+            assert!(!zh.is_empty() && !en.is_empty());
+        }
+        let f = Facility {
+            code: "X1".into(), source: "abc".into(),
+            categories: vec!["daycare".into(), "respite".into()],
+            lon: Some(121.2), lat: Some(24.9), ..Default::default()
+        };
+        assert!(in_collection(&f, "facilities"));
+        assert!(in_collection(&f, "abc"));
+        assert!(in_collection(&f, "daycare"));
+        assert!(in_collection(&f, "respite"));
+        assert!(!in_collection(&f, "home_care"));
+        assert!(!in_collection(&f, "residential"));
+        let r = Facility { source: "residential".into(),
+            categories: vec!["residential".into()], ..Default::default() };
+        assert!(in_collection(&r, "residential"));
+        let c = Facility { source: "ccare".into(),
+            categories: vec!["community_station".into()], ..Default::default() };
+        assert!(in_collection(&c, "community_station"));
+        assert_eq!(feature_id(&f), "abc:X1");
+    }
+
+    #[test]
+    fn ogc_bbox_pagination_filters() {
+        let mk = |code: &str, lon: f64, lat: f64| Facility {
+            code: code.into(), source: "abc".into(), county_code: "68000".into(),
+            county_zh: "桃園市".into(), categories: vec!["daycare".into()],
+            lon: Some(lon), lat: Some(lat), ..Default::default()
+        };
+        let facs = vec![mk("A", 121.2, 24.9), mk("B", 120.9, 24.8),
+            Facility { code: "N".into(), source: "abc".into(),
+                categories: vec!["daycare".into()], ..Default::default() }];
+        // bbox keeps only the Taoyuan point; no-coord point excluded by bbox.
+        let q = OgcQ { bbox: Some("121.0,24.85,121.4,25.0".into()), ..Default::default() };
+        let rows = ogc_select(&facs, "daycare", &q).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].code, "A");
+        // Without bbox all three match; no-coord geometry is null, not faked.
+        let q = OgcQ::default();
+        assert_eq!(ogc_select(&facs, "facilities", &q).unwrap().len(), 3);
+        assert!(facility_feature(&facs[2])["geometry"].is_null());
+        assert_eq!(facility_feature(&facs[0])["geometry"]["coordinates"][0], 121.2);
+        // Malformed bbox is an error, never silently ignored.
+        let q = OgcQ { bbox: Some("bogus".into()), ..Default::default() };
+        assert!(ogc_select(&facs, "facilities", &q).is_err());
+        let q = OgcQ { bbox: Some("122,25,121,24".into()), ..Default::default() };
+        assert!(ogc_select(&facs, "facilities", &q).is_err());
+        assert_eq!(parse_bbox("118,21,122.1,26.5"), Some((118.0, 21.0, 122.1, 26.5)));
+        assert_eq!(parse_bbox("118,21,122"), None);
+    }
+
+    #[test]
+    fn wfs_wms_axis_order_and_xml_escape() {
+        // WFS CRS84 bbox is lon,lat; EPSG:4326 suffix means lat,lon input.
+        assert_eq!(wfs_bbox("121,24.8,121.4,25.1"), Some((121.0, 24.8, 121.4, 25.1)));
+        assert_eq!(wfs_bbox("24.8,121,25.1,121.4,urn:ogc:def:crs:EPSG::4326"),
+            Some((121.0, 24.8, 121.4, 25.1)));
+        // WMS 1.3 EPSG:4326 bbox is lat,lon and must be swapped; CRS:84 not.
+        let mut q = HashMap::new();
+        q.insert("bbox".into(), "21.0,118.0,26.5,122.1".into());
+        q.insert("crs".into(), "EPSG:4326".into());
+        assert_eq!(wms_bbox(&q), Some((118.0, 21.0, 122.1, 26.5)));
+        q.insert("bbox".into(), "118.0,21.0,122.1,26.5".into());
+        q.insert("crs".into(), "CRS:84".into());
+        assert_eq!(wms_bbox(&q), Some((118.0, 21.0, 122.1, 26.5)));
+        assert_eq!(xml_escape("a<b>&\"c\""), "a&lt;b&gt;&amp;&quot;c&quot;");
+        let mut q = HashMap::new();
+        q.insert("layers".into(), "longtermcare:daycare,residential".into());
+        assert_eq!(wms_layers(&q), vec!["daycare".to_string(), "residential".to_string()]);
+        q.insert("layers".into(), "all".into());
+        assert_eq!(wms_layers(&q), vec!["facilities".to_string()]);
     }
 }

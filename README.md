@@ -41,6 +41,7 @@
   點圓點看機構資訊）與 GeoJSON 匯出；關鍵字＋縣市＋區別快速搜尋
   （即時過濾、清單分頁、點清單定位地圖）；座標經台灣範圍驗證，異常點不繪製
 - CSV 匯出（縣市彙總、機構清單）；1966 專線資訊
+- OGC API - Features（`/ogc`）＋ WFS 2.0（`/wfs`）＋ WMS 1.3（`/wms`，SVG/BMP）：18 個 collections（全部機構點位、ABC／住宿式／社區關懷據點＋14 類特約服務），大量點位以 bbox＋分頁查詢（OGC limit 預設 100／上限 1000；WFS count 預設 1000／上限 5000＋startIndex、resultType=hits）
 
 ### 資料來源（2026-12-26 實測，免金鑰）
 - 衛生福利部長照服務資源地理地圖 <https://ltcpgis.mohw.gov.tw/>：
@@ -91,6 +92,7 @@ care, call the **1966 hotline** (Mon-Fri 08:30-12:00, 13:30-17:30, first
   keyword + county + district (instant filtering, paginated list,
   click a row to locate it); coordinates validated against the Taiwan box
 - CSV export (county summary, facility list); 1966 hotline information
+- OGC API - Features (`/ogc`) + WFS 2.0 (`/wfs`) + WMS 1.3 (`/wms`, SVG/BMP): 18 collections (all facility points, ABC / residential / community stations + 14 contracted-service categories); page the ~17k points with bbox + limit/offset (OGC default 100, max 1000) or WFS count/startIndex (default 1000, max 5000, resultType=hits)
 
 ### Data sources (verified 2026-12-26, keyless)
 - MOHW Long-term Care Resource GIS <https://ltcpgis.mohw.gov.tw/>:

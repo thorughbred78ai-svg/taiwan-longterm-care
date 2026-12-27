@@ -18,6 +18,9 @@ cargo run --release   # http://127.0.0.1:8933
 - `GET /api/summary.csv`, `GET /api/facilities.csv`
 - `GET /api/hotline` 1966 hotline hours
 - `GET /api/sources`, `GET /api/health`
+- OGC API - Features `/ogc/collections/{id}/items?bbox=&limit=&offset=`
+  (18 collections: facilities/abc/residential/community_station + 14
+  categories; limit default 100 max 1000), WFS 2.0 `/wfs`, WMS 1.3 `/wms`
 
 Categories: daycare, home_care, small_multi, family_foster, group_home,
 alley_station, case_mgmt, transport, respite, assistive, professional,
