@@ -1,6 +1,6 @@
 [package]
 name = "taiwan-longterm-care"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "台灣長照資源缺口地圖 / Taiwan Long-term Care Gap Map: 1966 ABC sites, day care and home-care capacity vs elderly population by county (keyless)"
 license = "MIT"

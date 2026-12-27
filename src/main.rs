@@ -915,7 +915,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "service": "taiwan-longterm-care",
-        "version": "1.0.1",
+        "version": env!("CARGO_PKG_VERSION"),
         "facilities_loaded": d.facilities.len(),
         "population_ym": d.population.as_ref().map(|p| p.ym.clone()),
         "population_fetching": d.pop_fetching,
