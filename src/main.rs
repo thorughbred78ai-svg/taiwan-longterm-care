@@ -1024,7 +1024,7 @@ async fn api_districts(
     Json(json!({"total": districts.len(), "districts": districts})).into_response()
 }
 
-/// Compact map points for Leaflet clustering. Only facilities whose
+/// Compact map points for MapLibre GL JS clustering. Only facilities whose
 /// coordinates pass the Taiwan check are returned; the count excluded is
 /// reported so the UI can say so instead of silently dropping them.
 async fn api_map_points(

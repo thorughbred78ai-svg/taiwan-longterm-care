@@ -37,7 +37,7 @@
   社區照顧關懷據點
 - 缺口提示：日照／居家／床數每萬名長者單位數與全國中位數比較
   （**相對提示，非充足性或品質認定**）
-- GIS 點位圖（Leaflet + MarkerCluster 聚合、OSM／NLSC 圖磚、可縮放平移、
+- GIS 點位圖（MapLibre GL JS + MarkerCluster 聚合、OSM／NLSC 圖磚、可縮放平移、
   點圓點看機構資訊）與 GeoJSON 匯出；關鍵字＋縣市＋區別快速搜尋
   （即時過濾、清單分頁、點清單定位地圖）；座標經台灣範圍驗證，異常點不繪製
 - CSV 匯出（縣市彙總、機構清單）；1966 專線資訊
@@ -86,7 +86,7 @@ care, call the **1966 hotline** (Mon-Fri 08:30-12:00, 13:30-17:30, first
   occupancy, community care stations
 - Gap hints: day-care / home-care / beds per 10,000 elderly versus the
   national median (**relative hint only, not an adequacy or quality finding**)
-- GIS point map (Leaflet + MarkerCluster, OSM/NLSC tiles, zoom/pan,
+- GIS point map (MapLibre GL JS + MarkerCluster, OSM/NLSC tiles, zoom/pan,
   click a dot for facility details) and GeoJSON export; quick search by
   keyword + county + district (instant filtering, paginated list,
   click a row to locate it); coordinates validated against the Taiwan box
@@ -126,3 +126,8 @@ Or run the Release binary. See `systemd/` for socket activation
 - Binds 127.0.0.1 with no login; do not expose directly to the internet
 
 Creator: HHHuang. See also the [Taiwan Water Open Series](https://github.com/thorughbred78ai-svg/taiwan-water-open-series).
+
+## 地圖引擎 / Map engine
+
+- 繁體中文：互動地圖使用 MapLibre GL JS 4.7.1 與 OpenFreeMap 向量圖磚（OpenStreetMap 資料）；NLSC 臺灣通用電子地圖與 WMS 疊圖仍可切換。縮放、拖曳、popup 與搜尋行為維持不變；無資料或無法判讀時不標示安全。
+- English: Interactive maps use MapLibre GL JS 4.7.1 with OpenFreeMap vector tiles (OpenStreetMap data); NLSC e-Map raster and WMS overlays remain switchable. Zoom, pan, popups and search are preserved; missing or cannot-judge data is never shown as safe.
