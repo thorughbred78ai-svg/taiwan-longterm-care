@@ -44,6 +44,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod ai_feature;
+mod ai_status;
+#[allow(dead_code)]
+mod pmtiles;
 const INDEX: &str = include_str!("index.html");
 const GIS_BASE: &str = "https://ltcpgis.mohw.gov.tw/csv";
 const RIS_BASE: &str = "https://www.ris.gov.tw/rs-opendata/api/v1/datastore/ODRP014";
@@ -1737,6 +1741,58 @@ async fn wms(
     }
 }
 
+
+// ---- Batch B flagship rollout: local AI gate + evidence + PMTiles info ----
+fn ai_gate_b() -> &'static std::sync::atomic::AtomicBool {
+    static GATE: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::atomic::AtomicBool::new(
+        std::env::var("AI_ENABLED").map(|v| v.trim() != "0").unwrap_or(true)))
+}
+fn ai_enabled_b() -> bool { ai_gate_b().load(std::sync::atomic::Ordering::Relaxed) }
+async fn ai_status_h() -> axum::Json<serde_json::Value> {
+    axum::Json(ai_feature::status(ai_enabled_b(), "127.0.0.1:11434"))
+}
+async fn ai_start_h() -> axum::Json<serde_json::Value> {
+    ai_gate_b().store(true, std::sync::atomic::Ordering::Relaxed);
+    axum::Json(ai_feature::status(ai_enabled_b(), "127.0.0.1:11434"))
+}
+async fn ai_stop_h() -> axum::Json<serde_json::Value> {
+    ai_gate_b().store(false, std::sync::atomic::Ordering::Relaxed);
+    axum::Json(ai_feature::status(false, "127.0.0.1:11434"))
+}
+async fn ai_task_h(axum::Json(req): axum::Json<serde_json::Value>) -> axum::Json<serde_json::Value> {
+    let enabled = ai_enabled_b();
+    axum::Json(tokio::task::spawn_blocking(move || {
+        ai_feature::run_task(enabled, &req, "long-term care institutions and relative gap hints; missing is cannot_judge", "127.0.0.1:11434")
+    }).await.unwrap_or_else(|_| serde_json::json!({"status":"cannot_judge","cannot_judge":true,"reason":"task_panicked"})))
+}
+async fn evidence_h() -> axum::Json<serde_json::Value> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    axum::Json(serde_json::json!({
+        "service": "taiwan-longterm-care",
+        "evidence_status": "partial",
+        "provenance_zh": "資料來源清單見 README.md 與 docs/API.md；本服務未儲存逐筆來源紀錄，未記錄者為 cannot_judge，不代表安全/正常/合格",
+        "provenance_en": "Sources are listed in README.md and docs/API.md; per-record provenance is not stored by this service and unrecorded provenance is cannot_judge, never safe",
+        "per_record_provenance": "cannot_judge",
+        "ai_status_endpoint": "/api/ai/status",
+        "generated_at_unix": now
+    }))
+}
+
+async fn pmtiles_info_h() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "service": "taiwan-longterm-care", "status": "cannot_judge", "judgeable": false,
+        "format": "PMTiles v3 (MVT, uncompressed)",
+        "reason_zh": "PMTiles v3 writer 已納入 src/pmtiles.rs（含單元測試），但本批尚未將本服務 collection 接上封存產生；回 cannot_judge，絕不回空檔或臆測幾何",
+        "reason_en": "PMTiles v3 writer is included (src/pmtiles.rs, unit-tested) but no collection of this service is wired to archive generation in this batch; cannot_judge, never an empty or guessed archive",
+        "existing_geo_endpoints": ["/api/geojson", "/ogc/collections"],
+        "max_zoom_range": [0, 14],
+        "languages": ["zh-TW", "en", "ja", "ko", "fr", "de"],
+        "i18n_note": "Homepage main copy only in six languages; untranslated content remains zh-TW/en (partial, labelled in UI)"
+    }))
+}
+
 #[tokio::main]
 async fn main() {
     let state = Arc::new(AppState {
@@ -1748,6 +1804,12 @@ async fn main() {
     let activity_state = state.clone();
     let app = Router::new()
         .route("/", get(index_page))
+        .route("/api/ai/status", axum::routing::get(ai_status_h))
+        .route("/api/ai/start", axum::routing::post(ai_start_h))
+        .route("/api/ai/stop", axum::routing::post(ai_stop_h))
+        .route("/api/ai/task", axum::routing::post(ai_task_h))
+        .route("/api/evidence", axum::routing::get(evidence_h))
+        .route("/api/pmtiles", axum::routing::get(pmtiles_info_h))
         .route("/api/health", get(health))
         .route("/api/summary", get(api_summary))
         .route("/api/facilities", get(api_facilities))
